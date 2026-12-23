@@ -7,11 +7,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'base_downloader.dart';
-import 'chunk.dart';
 import 'exceptions.dart';
-import 'file_downloader.dart';
-import 'models.dart';
 import 'json_processor.dart';
+import 'logical_task/logical_task_handler.dart';
+import 'logical_task/logical_task_models.dart';
+import 'models.dart';
 import 'permissions.dart';
 import 'queue/serial_job_queue.dart';
 import 'task.dart';
@@ -27,7 +27,82 @@ abstract base class NativeDownloader extends BaseDownloader {
     'com.bbflight.background_downloader.background',
   );
 
+  static int? _callbackDispatcherRawHandle;
+  static Future<void>? _registerCallbackDispatcherFuture;
+
   late final SerialJobQueue<MethodCall, dynamic> _jobQueue;
+
+  /// Register [_callbackDispatcherRawHandle] with native storage upon first
+  /// encounter of a task with callbacks or a [LogicalTask] handler
+  Future<void> _registerCallbackDispatcher(
+    Task? task, {
+    bool force = false,
+  }) async {
+    if ((force || task?.options?.hasCallback == true || task is LogicalTask) &&
+        _callbackDispatcherRawHandle == null) {
+      await (_registerCallbackDispatcherFuture ??= () async {
+        try {
+          final rawHandle = PluginUtilities.getCallbackHandle(
+            initCallbackDispatcher,
+          )?.toRawHandle();
+          if (rawHandle != null) {
+            final success = await NativeDownloader.methodChannel
+                .invokeMethod<bool>('registerCallbackDispatcher', rawHandle);
+            if (success == true) {
+              _callbackDispatcherRawHandle = rawHandle;
+              log.fine('Registered callbackDispatcher with handle $rawHandle');
+            } else {
+              log.warning('Could not register callbackDispatcher');
+            }
+          } else {
+            log.warning(
+              'Could not obtain rawHandle for initCallbackDispatcher',
+            );
+          }
+        } finally {
+          _registerCallbackDispatcherFuture = null;
+        }
+      }());
+    }
+  }
+
+  @override
+  Future<bool> registerLogicalTaskHandler({
+    required String protocol,
+    required LogicalTaskHandlerFactory factory,
+    bool registerPlugins = false,
+  }) async {
+    if (protocol.isEmpty) {
+      throw ArgumentError('protocol cannot be empty');
+    }
+    final handle = PluginUtilities.getCallbackHandle(factory);
+    if (handle == null) {
+      throw ArgumentError(
+        'LogicalTaskHandlerFactory must be a top-level or static function '
+        'annotated with @pragma("vm:entry-point")',
+      );
+    }
+    await _registerCallbackDispatcher(null, force: true);
+    return await methodChannel.invokeMethod<bool>(
+          'registerLogicalTaskHandler',
+          [protocol, handle.toRawHandle(), registerPlugins],
+        ) ??
+        false;
+  }
+
+  @override
+  Future<void> unregisterLogicalTaskHandler(String protocol) async {
+    await methodChannel.invokeMethod<void>(
+      'unregisterLogicalTaskHandler',
+      protocol,
+    );
+  }
+
+  @override
+  bool get handlesRetriesNatively => handlesRetriesNativelyForTesting ?? true;
+
+  @override
+  bool get handlesResumeNatively => true;
 
   /// Initializes the background channel and starts listening for messages from
   /// the native side
@@ -65,20 +140,7 @@ abstract base class NativeDownloader extends BaseDownloader {
       // simple status update
       case ('statusUpdate', final int statusOrdinal):
         final status = TaskStatus.values[statusOrdinal];
-        if (task.group != BaseDownloader.chunkGroup) {
-          processStatusUpdate(TaskStatusUpdate(task, status));
-        } else {
-          // this is a chunk task, so pass to native
-          Future.delayed(const Duration(milliseconds: 100)).then(
-            (_) => methodChannel.invokeMethod('chunkStatusUpdate', [
-              Chunk.getParentTaskId(task),
-              task.taskId,
-              status.index,
-              null,
-              null,
-            ]),
-          );
-        }
+        processStatusUpdate(TaskStatusUpdate(task, status));
 
       // status update with responseBody, responseHeaders, responseStatusCode, mimeType and charSet (normal completion)
       case (
@@ -93,40 +155,27 @@ abstract base class NativeDownloader extends BaseDownloader {
         ],
       ):
         final status = TaskStatus.values[statusOrdinal];
-        if (task.group != BaseDownloader.chunkGroup) {
-          final Map<String, String>? cleanResponseHeaders =
-              responseHeaders == null
-              ? null
-              : {
-                  for (final entry in responseHeaders.entries.where(
-                    (entry) => entry.key != null && entry.value != null,
-                  ))
-                    entry.key.toString().toLowerCase(): entry.value.toString(),
-                };
-          processStatusUpdate(
-            TaskStatusUpdate(
-              task,
-              status,
-              null,
-              responseBody,
-              cleanResponseHeaders,
-              responseStatusCode,
-              mimeType,
-              charSet,
-            ),
-          );
-        } else {
-          // this is a chunk task, so pass to native
-          Future.delayed(const Duration(milliseconds: 100)).then(
-            (_) => methodChannel.invokeMethod('chunkStatusUpdate', [
-              Chunk.getParentTaskId(task),
-              task.taskId,
-              status.index,
-              null,
-              responseBody,
-            ]),
-          );
-        }
+        final Map<String, String>? cleanResponseHeaders =
+            responseHeaders == null
+            ? null
+            : {
+                for (final entry in responseHeaders.entries.where(
+                  (entry) => entry.key != null && entry.value != null,
+                ))
+                  entry.key.toString().toLowerCase(): entry.value.toString(),
+              };
+        processStatusUpdate(
+          TaskStatusUpdate(
+            task,
+            status,
+            null,
+            responseBody,
+            cleanResponseHeaders,
+            responseStatusCode,
+            mimeType,
+            charSet,
+          ),
+        );
 
       // status update with TaskException and responseBody
       case (
@@ -140,30 +189,16 @@ abstract base class NativeDownloader extends BaseDownloader {
         ],
       ):
         final status = TaskStatus.values[statusOrdinal];
-        TaskException? exception;
-        if (status == TaskStatus.failed) {
-          exception = TaskException.fromTypeString(
-            typeString,
-            description,
-            httpResponseCode,
-          );
-        }
-        if (task.group != BaseDownloader.chunkGroup) {
-          processStatusUpdate(
-            TaskStatusUpdate(task, status, exception, responseBody),
-          );
-        } else {
-          // this is a chunk task, so pass to native
-          Future.delayed(const Duration(milliseconds: 100)).then(
-            (_) => methodChannel.invokeMethod('chunkStatusUpdate', [
-              Chunk.getParentTaskId(task),
-              task.taskId,
-              status.index,
-              exception?.toJsonString(),
-              responseBody,
-            ]),
-          );
-        }
+        final exception = status == TaskStatus.failed
+            ? TaskException.fromTypeString(
+                typeString,
+                description,
+                httpResponseCode,
+              )
+            : null;
+        processStatusUpdate(
+          TaskStatusUpdate(task, status, exception, responseBody),
+        );
 
       case (
         'progressUpdate',
@@ -174,70 +209,21 @@ abstract base class NativeDownloader extends BaseDownloader {
           final int timeRemaining,
         ],
       ):
-        if (task.group != BaseDownloader.chunkGroup) {
-          processProgressUpdate(
-            TaskProgressUpdate(
-              task,
-              progress,
-              expectedFileSize,
-              networkSpeed,
-              Duration(milliseconds: timeRemaining),
-            ),
-          );
-        } else {
-          // this is a chunk task, so pass parent taskId,
-          // chunk taskId and progress to native
-          Future.delayed(const Duration(milliseconds: 100)).then(
-            (_) => methodChannel.invokeMethod('chunkProgressUpdate', [
-              Chunk.getParentTaskId(task),
-              task.taskId,
-              progress,
-            ]),
-          );
-        }
-
-      case ('canResume', final bool canResume):
-        setCanResume(task, canResume);
-
-      // resumeData Android and Desktop variant
-      case (
-        'resumeData',
-        [final String data, final int requiredStartByte, final String? eTag],
-      ):
-        setResumeData(ResumeData(task, data, requiredStartByte, eTag));
-
-      // resumeData iOS and ParallelDownloads variant
-      case ('resumeData', final String data):
-        setResumeData(ResumeData(task, data));
+        processProgressUpdate(
+          TaskProgressUpdate(
+            task,
+            progress,
+            expectedFileSize,
+            networkSpeed,
+            Duration(milliseconds: timeRemaining),
+          ),
+        );
 
       case ('notificationTap', final int notificationTypeOrdinal):
         final notificationType =
             NotificationType.values[notificationTypeOrdinal];
         processNotificationTap(task, notificationType);
         return true; // this message requires a confirmation
-
-      // from ParallelDownloadTask
-      case ('enqueueChild', final String childTaskJsonString):
-        final childTask = await JsonProcessor().decodeTask(childTaskJsonString);
-        Future.delayed(const Duration(milliseconds: 100))
-            .then((_) => FileDownloader().enqueue(childTask));
-
-      // from ParallelDownloadTask
-      case ('cancelTasksWithId', final String listOfTaskIdsJson):
-        final taskIds = List<String>.from(jsonDecode(listOfTaskIdsJson));
-        Future.delayed(const Duration(milliseconds: 100))
-            .then((_) => FileDownloader().cancelTasksWithIds(taskIds));
-
-      // from ParallelDownloadTask
-      case ('pauseTasks', final String listOfTasksJson):
-        final listOfTasks = await JsonProcessor().decodeDownloadTaskList(
-          listOfTasksJson,
-        );
-        Future.delayed(const Duration(milliseconds: 100)).then((_) async {
-          for (final chunkTask in listOfTasks) {
-            await FileDownloader().pause(chunkTask);
-          }
-        });
 
       // for permission request results
       case ('permissionRequestResult', final int statusOrdinal):
@@ -257,9 +243,11 @@ abstract base class NativeDownloader extends BaseDownloader {
 
   @override
   Future<bool> enqueue(Task task) async {
-    super.enqueue(task);
+    await _registerCallbackDispatcher(task);
+    await super.enqueue(task);
     final notificationConfig = notificationConfigForTask(task);
-    return await methodChannel.invokeMethod<bool>('enqueue', [
+    final success =
+        await methodChannel.invokeMethod<bool>('enqueue', [
           jsonEncode(task.toJson()),
           if (notificationConfig != null)
             jsonEncode(notificationConfig.toJson())
@@ -267,19 +255,29 @@ abstract base class NativeDownloader extends BaseDownloader {
             null,
         ]) ??
         false;
+    if (!success) {
+      clearCanResumeTask(task);
+    }
+    return success;
   }
 
   @override
   Future<List<bool>> enqueueAll(Iterable<Task> tasks) async {
-    for (final task in tasks.where((task) => task.allowPause)) {
-      canResumeTask[task] = Completer();
+    final taskList = tasks.toList(growable: false);
+    for (final task in taskList) {
+      if (task.options?.hasCallback == true || task is LogicalTask) {
+        await _registerCallbackDispatcher(task);
+        if (_callbackDispatcherRawHandle != null) {
+          break;
+        }
+      }
     }
-    tasks.forEach(registerTaskNotificationConfig);
+    taskList.forEach(registerTaskNotificationConfig);
     final (
       String tasksJsonString,
       String notificationConfigsJsonString,
     ) = await JsonProcessor().encodeTaskAndNotificationConfig(
-      tasks,
+      taskList,
       notificationConfigs,
     );
     final result =
@@ -288,7 +286,16 @@ abstract base class NativeDownloader extends BaseDownloader {
           notificationConfigsJsonString,
         ]) ??
         [];
-    return result.map((item) => item is bool ? item : false).toList();
+    final results = List<bool>.generate(
+      taskList.length,
+      (i) => i < result.length && result[i] is bool ? result[i] as bool : false,
+    );
+    for (var i = 0; i < taskList.length; i++) {
+      if (!results[i]) {
+        clearCanResumeTask(taskList[i]);
+      }
+    }
+    return results;
   }
 
   @override
@@ -311,13 +318,17 @@ abstract base class NativeDownloader extends BaseDownloader {
       allGroups,
     );
     final result =
-        await methodChannel.invokeMethod<List<dynamic>?>(
-          'allTasks',
-          allGroups ? null : group,
-        ) ??
+        await methodChannel.invokeMethod<List<dynamic>?>('allTasks', [
+          if (allGroups) null else group,
+          includeTasksWaitingToRetry,
+        ]) ??
         [];
     final tasks = await JsonProcessor().decodeTaskList(result);
-    return [...retryAndPausedTasks, ...tasks];
+    final seenIds = <String>{};
+    return [
+      for (final task in [...retryAndPausedTasks, ...tasks])
+        if (seenIds.add(task.taskId)) task,
+    ];
   }
 
   @override
@@ -359,35 +370,76 @@ abstract base class NativeDownloader extends BaseDownloader {
 
   @override
   Future<bool> resume(Task task) async {
-    if (await super.resume(task)) {
-      task = awaitTasks.containsKey(task)
-          ? awaitTasks.keys.firstWhere(
-              (awaitTask) => awaitTask.taskId == task.taskId,
-            )
-          : task;
-      final taskResumeData = await getResumeData(task.taskId);
-      if (taskResumeData != null) {
-        final notificationConfig = notificationConfigForTask(task);
-        final enqueueSuccess =
-            await methodChannel.invokeMethod<bool>('enqueue', [
-              jsonEncode(task.toJson()),
-              if (notificationConfig != null)
-                jsonEncode(notificationConfig.toJson())
-              else
-                null,
-              taskResumeData.data,
-              taskResumeData.requiredStartByte,
-              taskResumeData.eTag,
-            ]) ??
-            false;
-        if (enqueueSuccess && task is ParallelDownloadTask) {
-          return resumeChunkTasks(task, taskResumeData);
-        }
-        return enqueueSuccess;
+    await super.resume(task);
+    task = awaitTasks.containsKey(task)
+        ? awaitTasks.keys.firstWhere(
+            (awaitTask) => awaitTask.taskId == task.taskId,
+          )
+        : task;
+    await _registerCallbackDispatcher(task);
+    registerTaskNotificationConfig(task);
+    final notificationConfig = notificationConfigForTask(task);
+    return await methodChannel.invokeMethod<bool>('resume', [
+          jsonEncode(task.toJson()),
+          if (notificationConfig != null)
+            jsonEncode(notificationConfig.toJson())
+          else
+            null,
+        ]) ??
+        false;
+  }
+
+  @override
+  Future<bool> taskCanResume(Task task) async =>
+      await methodChannel.invokeMethod<bool>(
+        'taskCanResume',
+        jsonEncode(task.toJson()),
+      ) ??
+      false;
+
+  @override
+  Future<List<Task>> getPausedTasks() async {
+    final result =
+        await methodChannel.invokeMethod<List<dynamic>?>('pausedTasks') ?? [];
+    return JsonProcessor().decodeTaskList(result);
+  }
+
+  @override
+  Future<Task?> getPausedTask(String taskId) async {
+    final tasks = await getPausedTasks();
+    for (final task in tasks) {
+      if (task.taskId == taskId) {
+        return task;
       }
     }
-    return false;
+    return null;
   }
+
+  @override
+  Future<void> setPausedTask(Task task) async {}
+
+  @override
+  Future<void> removePausedTask([String? taskId]) async {}
+
+  @override
+  Future<ResumeData?> getResumeData(String taskId) async {
+    final raw = await methodChannel.invokeMethod<String?>(
+      'getResumeData',
+      taskId,
+    );
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    return ResumeData.fromJsonString(raw);
+  }
+
+  @override
+  Future<void> setResumeData(ResumeData resumeData) => methodChannel
+      .invokeMethod<bool>('setResumeData', jsonEncode(resumeData.toJson()));
+
+  @override
+  Future<void> removeResumeData([String? taskId]) =>
+      methodChannel.invokeMethod<void>('removeResumeData', taskId);
 
   @override
   Future<bool> requireWiFi(
@@ -427,18 +479,20 @@ abstract base class NativeDownloader extends BaseDownloader {
   /// StatusUpdates has a mixed Task & TaskStatus json representation 'taskStatus'
   /// ProgressUpdates has a mixed Task & double json representation 'progress'
   @override
-  Future<Map<String, String>> popUndeliveredData(Undelivered dataType) async {
-    final String jsonString = await switch (dataType) {
-      Undelivered.resumeData => methodChannel.invokeMethod('popResumeData'),
-      Undelivered.statusUpdates => methodChannel.invokeMethod(
-        'popStatusUpdates',
-      ),
-      Undelivered.progressUpdates => methodChannel.invokeMethod(
-        'popProgressUpdates',
-      ),
-    };
-    return Map.from(jsonDecode(jsonString));
-  }
+  Future<Map<String, String>> popUndeliveredData(Undelivered dataType) async =>
+      switch (dataType) {
+        Undelivered.resumeData => {},
+        Undelivered.statusUpdates => Map.from(
+          jsonDecode(
+            await methodChannel.invokeMethod('popStatusUpdates') as String,
+          ),
+        ),
+        Undelivered.progressUpdates => Map.from(
+          jsonDecode(
+            await methodChannel.invokeMethod('popProgressUpdates') as String,
+          ),
+        ),
+      };
 
   @override
   Future<String?> moveToSharedStorage(
@@ -507,6 +561,19 @@ abstract base class NativeDownloader extends BaseDownloader {
         contentDisposition,
       ]) ??
       '';
+
+  @override
+  Future<List<Map<String, dynamic>>> testActiveNotifications() async {
+    final raw = await methodChannel.invokeMethod<List<dynamic>>(
+      'testActiveNotifications',
+    );
+    return raw?.map((e) => Map<String, dynamic>.from(e as Map)).toList() ?? [];
+  }
+
+  @override
+  Future<void> testCancelAllNotifications() async {
+    await methodChannel.invokeMethod('testCancelAllNotifications');
+  }
 
   @override
   Future<(String, String)> configureItem((String, dynamic) configItem) async {
@@ -606,54 +673,10 @@ abstract base class NativeDownloader extends BaseDownloader {
 }
 
 /// Android native downloader
-final class AndroidDownloader extends NativeDownloader {
+final class AndroidDownloader._internal() extends NativeDownloader {
   static final AndroidDownloader _singleton = AndroidDownloader._internal();
-  static int? _callbackDispatcherRawHandle;
 
   factory AndroidDownloader() => _singleton;
-
-  AndroidDownloader._internal();
-
-  @override
-  Future<bool> enqueue(Task task) async {
-    await _registerCallbackDispatcher(task);
-    return super.enqueue(task);
-  }
-
-  @override
-  Future<List<bool>> enqueueAll(Iterable<Task> tasks) async {
-    for (final task in tasks) {
-      await _registerCallbackDispatcher(task);
-    }
-    return super.enqueueAll(tasks);
-  }
-
-  /// On Android, need to register [_callbackDispatcherRawHandle] upon first
-  /// encounter of a task with callbacks
-  Future<void> _registerCallbackDispatcher(Task task) async {
-    // on Android, need to register [_callbackDispatcherRawHandle] upon first
-    // encounter of a task with callbacks
-    if (task.options?.hasCallback == true &&
-        _callbackDispatcherRawHandle == null) {
-      final rawHandle = PluginUtilities.getCallbackHandle(
-        initCallbackDispatcher,
-      )?.toRawHandle();
-      if (rawHandle != null) {
-        final success = await NativeDownloader.methodChannel.invokeMethod<bool>(
-          'registerCallbackDispatcher',
-          rawHandle,
-        );
-        if (success == true) {
-          _callbackDispatcherRawHandle = rawHandle;
-          log.fine('Registered callbackDispatcher with handle $rawHandle');
-        } else {
-          log.warning('Could not register callbackDispatcher');
-        }
-      } else {
-        log.warning('Could not obtain rawHandle for initCallbackDispatcher');
-      }
-    }
-  }
 
   @override
   dynamic platformConfig({
@@ -761,12 +784,10 @@ final class AndroidDownloader extends NativeDownloader {
 }
 
 /// iOS native downloader
-final class IOSDownloader extends NativeDownloader {
+final class IOSDownloader._internal() extends NativeDownloader {
   static final IOSDownloader _singleton = IOSDownloader._internal();
 
   factory IOSDownloader() => _singleton;
-
-  IOSDownloader._internal();
 
   /// On iOS we immediately initialize the callback dispatcher and start
   /// listening for callback messages from the native side
@@ -874,6 +895,20 @@ void initCallbackDispatcher() {
         final callBack = taskStatusUpdate.task.options?.onTaskFinishedCallBack;
         await callBack?.call(taskStatusUpdate);
         return null;
+
+      case 'onLogicalTaskEvent':
+        final eventJsonString = call.arguments as String;
+        final event = LogicalTaskEvent.fromJson(
+          Map<String, dynamic>.from(jsonDecode(eventJsonString) as Map),
+        );
+        final response = await dispatchLogicalTaskEvent(event);
+        return jsonEncode(response.toJson());
     }
+    return null;
   });
+  unawaited(
+    _callbackChannel
+        .invokeMethod<void>('callbackDispatcherReady')
+        .catchError((_) {}),
+  );
 }

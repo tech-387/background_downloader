@@ -1,5 +1,7 @@
 package com.bbflight.background_downloader
 
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
 import android.content.Context
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -12,6 +14,7 @@ import androidx.work.WorkManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -29,7 +32,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  *    will be re-enqueued with an appropriate delay
  */
 object WiFi {
-    private val scope = CoroutineScope(Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val requireWiFiQueue =
         Channel<RequireWiFiChange>(capacity = Channel.UNLIMITED)
@@ -47,10 +50,7 @@ object WiFi {
                 try {
                     // wait for the re-enqueues before the next change, with a timeout
                     if (change.execute() && withTimeoutOrNull(15000) { thisBatchEnd.await() } == null) {
-                        val clearedTaskIds = synchronized(BDPlugin.tasksToReEnqueue) {
-                            BDPlugin.tasksToReEnqueue.map { it.taskId }
-                                .also { BDPlugin.tasksToReEnqueue.clear() }
-                        }
+                        val clearedTaskIds = TaskCoordinator.clearReEnqueues()
                         Log.w(
                             BDPlugin.TAG,
                             "WiFi re-enqueue watchdog timeout, cleared taskIds $clearedTaskIds"
@@ -114,7 +114,7 @@ class RequireWiFiChange(
             putInt(BDPlugin.keyRequireWiFi, requireWifi.ordinal)
             apply()
         }
-        val tasksMap = getTaskMap(prefs)
+        val store = TaskStoreProvider.getInstance(applicationContext)
         val workManager = WorkManager.getInstance(applicationContext)
         val workInfos = workManager.getWorkInfosByTag(BDPlugin.TAG).get()
             .filter { !it.state.isFinished }
@@ -126,7 +126,10 @@ class RequireWiFiChange(
             val tags = workInfo.tags.filter { it.contains("taskId=") }
             if (tags.isNotEmpty()) {
                 val taskId = tags.first().substring(7)
-                val task = tasksMap[taskId]
+                val row = store.getTask(taskId)
+                val task = row?.let {
+                    runCatching { bdJson.decodeFromString<Task>(it.taskJson) }.getOrNull()
+                }
                 if (task != null && (task.isDownloadTask() || task.isUploadTask())) {
                     // compare with the constraints the work was enqueued with, which WorkManager
                     // keeps across app restarts, so work enqueued by an earlier process is included
@@ -148,17 +151,50 @@ class RequireWiFiChange(
                 }
             }
         }
-        BDPlugin.tasksToReEnqueue.addAll(tasksToCancel + tasksToPause)
-        tasksToPause.forEach { BDPlugin.pauseTaskWithId(it.taskId) }
+        if (Build.VERSION.SDK_INT >= 34) {
+            val jobScheduler =
+                applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+            for (jobInfo in jobScheduler.allPendingJobs) {
+                val taskIdExtra = jobInfo.extras.getString(TransferWorker.keyTaskId)
+                val task = if (taskIdExtra != null) {
+                    store.getTask(taskIdExtra)?.let {
+                        runCatching { bdJson.decodeFromString<Task>(it.taskJson) }.getOrNull()
+                    }
+                } else {
+                    val taskJson = jobInfo.extras.getString(TransferWorker.keyTask)
+                    taskJson?.let { runCatching { bdJson.decodeFromString<Task>(it) }.getOrNull() }
+                } ?: continue
+                if (task.isDownloadTask() || task.isUploadTask()) {
+                    val jobRequiresWifi = if (Build.VERSION.SDK_INT >= 28) {
+                        jobInfo.requiredNetwork?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    } else {
+                        @Suppress("DEPRECATION")
+                        jobInfo.networkType == JobInfo.NETWORK_TYPE_UNMETERED
+                    }
+                    if (BDPlugin.taskRequiresWifi(task) != jobRequiresWifi) {
+                        if (ActiveTransferRegistry.isUidtActive(task.taskId)) {
+                            if (rescheduleRunningTasks && task.isDownloadTask()) {
+                                tasksToPause.add(task)
+                            } else if (alsoRestartUploads && task.isUploadTask()) {
+                                tasksToCancel.add(task)
+                            }
+                        } else {
+                            tasksToCancel.add(task)
+                        }
+                    }
+                }
+            }
+        }
+        TaskCoordinator.markForReEnqueue(tasksToCancel + tasksToPause)
+        tasksToPause.forEach { TaskCoordinator.pause(applicationContext, it.taskId) }
         for (task in tasksToCancel) {
-            // the cancel's update is intercepted within cancelActiveTaskWithId, so an entry still
+            // the cancel's update is intercepted within TaskCoordinator, so an entry still
             // there means it sent none: the task finished before it was added, and its entry
             // would otherwise stay until the timeout
-            if (!BDPlugin.cancelActiveTaskWithId(applicationContext, task.taskId, workManager) ||
-                BDPlugin.tasksToReEnqueue.contains(task)
+            if (!TaskCoordinator.cancel(applicationContext, listOf(task.taskId)) ||
+                TaskCoordinator.removeFromReEnqueue(task)
             ) {
-                BDPlugin.tasksToReEnqueue.remove(task)
-                if (BDPlugin.tasksToReEnqueue.isEmpty()) {
+                if (!TaskCoordinator.hasPendingReEnqueues()) {
                     WiFi.reEnqueue(null) // nothing left to re-enqueue, so end the batch
                 }
             }

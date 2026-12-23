@@ -55,13 +55,10 @@ void main() {
         ];
         FileDownloader().registerCallbacks(taskStatusCallback: statusCallback);
         final enqueueResult = await FileDownloader().enqueueAll(tasks);
-        final expectedResult = Platform.isAndroid
-            ? [true, false, false]
-            : Platform.isIOS
-            // iOS does not catch lack of host until start of download
-            ? [true, false, true]
-            // Desktop does not catch any of these until download
-            : [true, true, true];
+        // All platforms reject invalid URLs at enqueue, and Android now
+        // stores the Task in SQLite instead of serializing full JSON into
+        // WorkManager's 10KB-capped Data, so large DataTask payloads succeed
+        const expectedResult = [true, false, true];
         expect(enqueueResult, equals(expectedResult));
       },
     );

@@ -12,6 +12,7 @@ import 'chunk.dart';
 import 'database.dart';
 import 'exceptions.dart';
 import 'file_downloader.dart';
+import 'logical_task/logical_task_models.dart';
 import 'models.dart';
 import 'native_downloader.dart';
 import 'permissions.dart';
@@ -51,7 +52,16 @@ abstract base class BaseDownloader {
   late final PersistentStorage _storage;
   late final Database database;
 
-  /// Set of tasks that are in `waitingToRetry` status
+  /// Optional test override for [handlesRetriesNatively]
+  bool? handlesRetriesNativelyForTesting;
+
+  /// Whether retries are managed natively instead of in Dart
+  bool get handlesRetriesNatively => handlesRetriesNativelyForTesting ?? false;
+
+  /// Whether resume data and paused task state are managed natively instead of in Dart
+  bool get handlesResumeNatively => false;
+
+  /// Set of tasks that are in `waitingToRetry` status (Desktop / non-native retries)
   final tasksWaitingToRetry = <Task>{};
 
   /// Completers used to check task completion in convenience functions
@@ -104,6 +114,15 @@ abstract base class BaseDownloader {
   /// Groups tracked in persistent database
   final trackedGroups = <String?>{};
 
+  /// Group prefixes tracked in persistent database (e.g. for scoped instances)
+  final trackedGroupPrefixes = <String>{};
+
+  /// Returns true if [group] is currently tracked in the database
+  bool isGroupTracked(String group) =>
+      trackedGroups.contains(null) ||
+      trackedGroups.contains(group) ||
+      trackedGroupPrefixes.any(group.startsWith);
+
   /// Map of tasks and completer to indicate whether task can be resumed
   final canResumeTask = <Task, Completer<bool>>{};
 
@@ -124,8 +143,11 @@ abstract base class BaseDownloader {
       >();
   Future<void> _lastDatabaseUpdate = Future.value();
 
-  /// Wait for all pending database updates to complete
-  Future<void> flushDatabaseUpdates() => _lastDatabaseUpdate;
+  /// Wait for all pending database updates queued at the time of the call
+  Future<void> flushDatabaseUpdates() async {
+    final pending = _lastDatabaseUpdate;
+    await pending;
+  }
 
   BaseDownloader();
 
@@ -143,6 +165,7 @@ abstract base class BaseDownloader {
     };
     instance._storage = persistentStorage;
     instance.database = database;
+    setDatabasePendingUpdatesFlush(database, instance.flushDatabaseUpdates);
     unawaited(instance.initialize());
     return instance;
   }
@@ -167,18 +190,31 @@ abstract base class BaseDownloader {
     _databaseUpdates.stream
         .asyncMap((data) async {
           try {
-            await _consumeUpdateTaskInDatabase(
-              data.$1,
-              data.$2,
-              data.$3,
-              data.$4,
-              data.$5,
+            await runInDatabaseUpdateZone(
+              () => _consumeUpdateTaskInDatabase(
+                data.$1,
+                data.$2,
+                data.$3,
+                data.$4,
+                data.$5,
+              ),
+            );
+          } catch (e, st) {
+            log.warning(
+              'Failed to update database for ${data.$1.taskId}: $e\n$st',
             );
           } finally {
-            data.$6.complete();
+            if (!data.$6.isCompleted) {
+              data.$6.complete();
+            }
           }
         })
-        .listen((_) {});
+        .listen(
+          (_) {},
+          onError: (Object e, StackTrace st) {
+            log.warning('Unexpected error in database update stream: $e\n$st');
+          },
+        );
     _initConnectivity();
     _readyCompleter.complete(true);
   }
@@ -194,15 +230,19 @@ abstract base class BaseDownloader {
               r == ConnectivityResult.wifi || r == ConnectivityResult.ethernet,
         );
         _onConnectivityChanged(connected, wifi);
-      });
-      _connectivity.checkConnectivity().then((results) {
-        final connected = results.any((r) => r != ConnectivityResult.none);
-        final wifi = results.any(
-          (r) =>
-              r == ConnectivityResult.wifi || r == ConnectivityResult.ethernet,
-        );
-        _onConnectivityChanged(connected, wifi);
-      });
+      }, onError: (_) {});
+      _connectivity
+          .checkConnectivity()
+          .then((results) {
+            final connected = results.any((r) => r != ConnectivityResult.none);
+            final wifi = results.any(
+              (r) =>
+                  r == ConnectivityResult.wifi ||
+                  r == ConnectivityResult.ethernet,
+            );
+            _onConnectivityChanged(connected, wifi);
+          })
+          .catchError((_) {});
     } catch (e) {
       log.finer('Connectivity initialization error: $e');
     }
@@ -269,11 +309,13 @@ abstract base class BaseDownloader {
   /// delivered to the downloader
   Future<void> retrieveLocallyStoredData() async {
     if (!retrievedLocallyStoredData) {
-      final resumeDataMap = await popUndeliveredData(Undelivered.resumeData);
-      for (final jsonString in resumeDataMap.values) {
-        final resumeData = ResumeData.fromJsonString(jsonString);
-        await setResumeData(resumeData);
-        await setPausedTask(resumeData.task);
+      if (!handlesResumeNatively) {
+        final resumeDataMap = await popUndeliveredData(Undelivered.resumeData);
+        for (final jsonString in resumeDataMap.values) {
+          final resumeData = ResumeData.fromJsonString(jsonString);
+          await setResumeData(resumeData);
+          await setPausedTask(resumeData.task);
+        }
       }
       final statusUpdateMap = await popUndeliveredData(
         Undelivered.statusUpdates,
@@ -347,11 +389,25 @@ abstract base class BaseDownloader {
     notificationConfigs.add(taskConfig);
   }
 
+  /// Registers a [LogicalTaskHandler] factory for [protocol].
+  ///
+  /// When [registerPlugins] is true, native platforms will register Flutter
+  /// plugins on the headless background engine used when the app is killed.
+  Future<bool> registerLogicalTaskHandler({
+    required String protocol,
+    required LogicalTaskHandlerFactory factory,
+    bool registerPlugins = false,
+  });
+
+  /// Unregisters the [LogicalTaskHandler] for [protocol].
+  Future<void> unregisterLogicalTaskHandler(String protocol);
+
   /// Enqueue the task
   @mustCallSuper
   Future<bool> enqueue(Task task) async {
+    tasksWaitingToRetry.remove(task);
     registerTaskNotificationConfig(task);
-    if (task.allowPause) {
+    if (!handlesResumeNatively && task.allowPause) {
       canResumeTask[task] = Completer();
     }
     return true; // dummy return, actual enqueue happens in subclass
@@ -419,20 +475,16 @@ abstract base class BaseDownloader {
     awaitTasks[taskToEnqueue] = taskCompleter;
     final enqueueSuccess = await enqueue(taskToEnqueue);
     if (!enqueueSuccess) {
-      log.warning('Could not enqueue task $taskToEnqueue');
+      log.warning('Could not enqueue taskId ${taskToEnqueue.taskId}');
       timer?.cancel();
-      awaitTasks.remove(taskToEnqueue);
-      _shortTaskStatusCallbacks.remove(task.taskId);
-      _shortTaskProgressCallbacks.remove(task.taskId);
-      _taskStatusCallbacks.remove(task.taskId);
-      _taskProgressCallbacks.remove(task.taskId);
-      return Future.value(
-        TaskStatusUpdate(
-          taskToEnqueue,
-          TaskStatus.failed,
-          TaskException('Could not enqueue task $taskToEnqueue'),
-        ),
+      clearCanResumeTask(taskToEnqueue);
+      final failedUpdate = TaskStatusUpdate(
+        taskToEnqueue,
+        TaskStatus.failed,
+        TaskException('Could not enqueue taskId ${taskToEnqueue.taskId}'),
       );
+      _awaitTaskStatusCallback(failedUpdate);
+      return taskCompleter.future;
     }
     if (timer != null) {
       taskCompleter.future.then((_) => timer?.cancel());
@@ -495,21 +547,42 @@ abstract base class BaseDownloader {
         .where((task) => task.group == group)
         .length;
     tasksWaitingToRetry.removeWhere((task) => task.group == group);
-    final pausedTasks = await getPausedTasks();
     var pausedCount = 0;
-    for (final task in pausedTasks) {
-      if (task.group == group) {
-        await removePausedTask(task.taskId);
-        pausedCount++;
+    if (!handlesResumeNatively) {
+      final pausedTasks = await getPausedTasks();
+      for (final task in pausedTasks) {
+        if (task.group == group) {
+          await removePausedTask(task.taskId);
+          pausedCount++;
+        }
       }
     }
     final awaitTasksToRemove = awaitTasks.keys
         .where((task) => task.group == group)
         .toList();
     for (final task in awaitTasksToRemove) {
-      awaitTasks.remove(task);
+      _awaitTaskStatusCallback(TaskStatusUpdate(task, TaskStatus.canceled));
     }
+    canResumeTask.removeWhere((task, completer) {
+      if (task.group == group) {
+        if (!completer.isCompleted) {
+          completer.complete(false);
+        }
+        return true;
+      }
+      return false;
+    });
     return retryCount + pausedCount + awaitTasksToRemove.length;
+  }
+
+  /// Removes any tracked [canResumeTask] entry for [task], completing an
+  /// incomplete completer with `false` so callers never hang.
+  @protected
+  void clearCanResumeTask(Task task) {
+    final completer = canResumeTask.remove(task);
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(false);
+    }
   }
 
   /// Returns a list of all tasks in progress, filtered by [group] unless
@@ -557,21 +630,28 @@ abstract base class BaseDownloader {
       tasksWaitingToRetry.remove(task);
       processStatusUpdate(TaskStatusUpdate(task, TaskStatus.canceled));
       processProgressUpdate(TaskProgressUpdate(task, progressCanceled));
-      updateNotification(task, null); // remove notification
+      updateNotification(task, TaskStatus.canceled);
     }
     final remainingTaskIds = taskIds.where(
       (taskId) => !matchingTaskIdsWaitingToRetry.contains(taskId),
     );
-    // cancel paused tasks
-    final pausedTasks = await getPausedTasks();
-    final pausedTaskIdsToCancel = pausedTasks
-        .where((task) => remainingTaskIds.contains(task.taskId))
-        .map((e) => e.taskId);
-    await cancelPausedPlatformTasksWithIds(pausedTasks, pausedTaskIdsToCancel);
-    // cancel remaining taskIds on the platform
-    final platformTaskIds = remainingTaskIds
-        .where((taskId) => !pausedTaskIdsToCancel.contains(taskId))
-        .toList(growable: false);
+    final List<String> platformTaskIds;
+    if (!handlesResumeNatively) {
+      // cancel paused tasks
+      final pausedTasks = await getPausedTasks();
+      final pausedTaskIdsToCancel = pausedTasks
+          .where((task) => remainingTaskIds.contains(task.taskId))
+          .map((e) => e.taskId);
+      await cancelPausedPlatformTasksWithIds(
+        pausedTasks,
+        pausedTaskIdsToCancel,
+      );
+      platformTaskIds = remainingTaskIds
+          .where((taskId) => !pausedTaskIdsToCancel.contains(taskId))
+          .toList(growable: false);
+    } else {
+      platformTaskIds = remainingTaskIds.toList(growable: false);
+    }
     if (platformTaskIds.isEmpty) {
       return true;
     }
@@ -587,7 +667,7 @@ abstract base class BaseDownloader {
       (null, final String group) => await FileDownloader().allTasks(
         group: group,
       ),
-      (null, null) => await FileDownloader().allTasks(),
+      (null, null) => await FileDownloader().allTasks(allGroups: true),
       _ => throw AssertionError(
         "Either 'tasks' or 'group' must be provided, or neither, but not both.",
       ),
@@ -610,7 +690,24 @@ abstract base class BaseDownloader {
         (element) => element.taskId == taskId,
       );
       if (task != null) {
+        if (task is LogicalTask) {
+          final canceled = await cancelPlatformTasksWithIds([task.taskId]);
+          if (!canceled) {
+            processStatusUpdate(TaskStatusUpdate(task, TaskStatus.canceled));
+            processProgressUpdate(TaskProgressUpdate(task, progressCanceled));
+            updateNotification(task, TaskStatus.canceled);
+          }
+          continue;
+        }
         final resumeData = await getResumeData(task.taskId);
+        if (task is LogicalTask) {
+          if (!await cancelPlatformTasksWithIds([task.taskId])) {
+            processStatusUpdate(TaskStatusUpdate(task, TaskStatus.canceled));
+            processProgressUpdate(TaskProgressUpdate(task, progressCanceled));
+            updateNotification(task, TaskStatus.canceled);
+          }
+          continue;
+        }
         if (resumeData != null) {
           if (task is ParallelDownloadTask) {
             final chunks = List<Chunk>.from(
@@ -676,11 +773,23 @@ abstract base class BaseDownloader {
   ///
   /// NOTE: on Android, when using [UriDownloadTask] the temp file is skipped
   /// and therefore the presence of the destination file is not marked as complete.
-  Future<void> trackTasks(String? group, bool markDownloadedComplete) async {
+  Future<void> trackTasks(
+    String? group,
+    bool markDownloadedComplete, {
+    bool isPrefix = false,
+  }) async {
     await ready; // no database operations until ready
-    trackedGroups.add(group);
+    if (isPrefix && group != null) {
+      trackedGroupPrefixes.add(group);
+    } else {
+      trackedGroups.add(group);
+    }
     if (markDownloadedComplete) {
-      final records = await database.allRecords(group: group);
+      final records = isPrefix && group != null
+          ? (await database.allRecords()).where(
+              (record) => record.task.group.startsWith(group),
+            )
+          : await database.allRecords(group: group);
       var startTime = DateTime.now();
       for (final record in records.where(
         (record) =>
@@ -708,7 +817,8 @@ abstract base class BaseDownloader {
   }
 
   /// Return true if we are tracking tasks
-  bool get isTrackingTasks => trackedGroups.isNotEmpty;
+  bool get isTrackingTasks =>
+      trackedGroups.isNotEmpty || trackedGroupPrefixes.isNotEmpty;
 
   /// Attempt to pause this [task]
   ///
@@ -718,31 +828,32 @@ abstract base class BaseDownloader {
   /// Pauses all tasks, or those in [tasks], or all tasks in group [group]
   ///
   /// Returns list of tasks that were paused
-  Future<List<DownloadTask>> pauseAll({
-    Iterable<DownloadTask>? tasks,
-    String? group,
-  }) async {
+  Future<List<Task>> pauseAll({Iterable<Task>? tasks, String? group}) async {
     final tasksToPause =
         switch ((tasks, group)) {
-              (final Iterable<DownloadTask> tasks, null) => tasks,
-              (null, final String group) => (await FileDownloader().allTasks(
+              (final Iterable<Task> tasks, null) => tasks,
+              (null, final String group) => await FileDownloader().allTasks(
                 group: group,
-              )) as Iterable<Task>,
-              (null, null) =>
-                (await FileDownloader().allTasks()) as Iterable<Task>,
+              ),
+              (null, null) => await FileDownloader().allTasks(allGroups: true),
               _ => throw AssertionError(
                 "Either 'tasks' or 'group' must be provided, or neither, but not both.",
               ),
             }
-            .whereType<DownloadTask>()
-            .where((task) => task.allowPause && task.post == null)
+            .where(
+              (task) => switch (task) {
+                DownloadTask() => task.allowPause && task.post == null,
+                LogicalTask() => task.allowPause,
+                _ => false,
+              },
+            )
             .toList(growable: false);
     final results = await pauseTaskList(tasksToPause);
     return tasksToPause
         .asMap() // Convert to a Map (index -> Task)
-        .entries // Get the entries of the Map (Iterable<MapEntry<int, DownloadTask>>)
+        .entries // Get the entries of the Map (Iterable<MapEntry<int, Task>>)
         .where((entry) => results[entry.key] == true) // Filter by success
-        .map((entry) => entry.value) // Extract the DownloadTask
+        .map((entry) => entry.value) // Extract the Task
         .toList(growable: false); // Convert back to a List
   }
 
@@ -757,12 +868,18 @@ abstract base class BaseDownloader {
   /// Returns true if successful
   @mustCallSuper
   Future<bool> resume(Task task) async {
+    tasksWaitingToRetry.remove(task);
+    if (handlesResumeNatively) {
+      return true;
+    }
     await removePausedTask(task.taskId);
-    if (await getResumeData(task.taskId) != null) {
-      final currentCompleter = canResumeTask[task];
-      if (currentCompleter == null || currentCompleter.isCompleted) {
-        // create if didn't exist or was completed
-        canResumeTask[task] = Completer();
+    if (task is LogicalTask || await getResumeData(task.taskId) != null) {
+      if (task.allowPause) {
+        final currentCompleter = canResumeTask[task];
+        if (currentCompleter == null || currentCompleter.isCompleted) {
+          // create if didn't exist or was completed
+          canResumeTask[task] = Completer();
+        }
       }
       return true;
     }
@@ -910,6 +1027,14 @@ abstract base class BaseDownloader {
     String contentDisposition,
   );
 
+  /// Returns currently active/delivered OS notifications for this app (Android/iOS testing only)
+  @visibleForTesting
+  Future<List<Map<String, dynamic>>> testActiveNotifications() async => [];
+
+  /// Cancels all active/delivered OS notifications and resets notification group state (testing only)
+  @visibleForTesting
+  Future<void> testCancelAllNotifications() async {}
+
   // Helper methods
 
   /// Closes the [updates] stream and re-initializes the [StreamController]
@@ -919,6 +1044,125 @@ abstract base class BaseDownloader {
       await updates.close();
     }
     updates = StreamController();
+  }
+
+  /// Per-task progress-aware retry tracking for non-native (Desktop) retries.
+  final _retryProgressStates =
+      <String, ({int highWaterMarkBytes, int totalRetriesUsed})>{};
+  static final _retryJitterRandom = Random();
+
+  /// Evaluates whether a failed [task] should be retried, taking into account
+  /// [TaskOptions.retryConfig] if present.
+  ///
+  /// When [TaskOptions.retryConfig] is `null`, preserves legacy behavior:
+  /// retries iff `task.retriesRemaining > 0`, with `2 << min(retryIndex, 8)`s.
+  @visibleForTesting
+  static ({
+    bool willRetry,
+    int nextRetriesRemaining,
+    Duration delay,
+    int highWaterMarkBytes,
+    int totalRetriesUsed,
+  })
+  evaluateRetry({
+    required Task task,
+    required int durableBytes,
+    required int highWaterMarkBytes,
+    required int totalRetriesUsed,
+    double? jitterFactorOverride,
+  }) {
+    final config = task.options?.retryConfig;
+    if (config == null) {
+      if (task.retriesRemaining <= 0) {
+        return (
+          willRetry: false,
+          nextRetriesRemaining: 0,
+          delay: Duration.zero,
+          highWaterMarkBytes: highWaterMarkBytes,
+          totalRetriesUsed: totalRetriesUsed,
+        );
+      }
+      final nextRemaining = task.retriesRemaining - 1;
+      final retryIndex = max(0, task.retries - nextRemaining - 1);
+      return (
+        willRetry: true,
+        nextRetriesRemaining: nextRemaining,
+        delay: Duration(seconds: 2 << min(retryIndex, 8)),
+        highWaterMarkBytes: highWaterMarkBytes,
+        totalRetriesUsed: totalRetriesUsed + 1,
+      );
+    }
+
+    if (task.retries <= 0 || totalRetriesUsed >= config.maxTotalRetries) {
+      return (
+        willRetry: false,
+        nextRetriesRemaining: 0,
+        delay: Duration.zero,
+        highWaterMarkBytes: highWaterMarkBytes,
+        totalRetriesUsed: totalRetriesUsed,
+      );
+    }
+
+    final madeProgress =
+        config.resetRetriesOnProgress &&
+        durableBytes > 0 &&
+        (durableBytes - highWaterMarkBytes) >= config.minProgressBytes;
+    final effectiveRemaining = madeProgress
+        ? task.retries
+        : task.retriesRemaining;
+    if (effectiveRemaining <= 0) {
+      return (
+        willRetry: false,
+        nextRetriesRemaining: 0,
+        delay: Duration.zero,
+        highWaterMarkBytes: highWaterMarkBytes,
+        totalRetriesUsed: totalRetriesUsed,
+      );
+    }
+
+    final nextRemaining = effectiveRemaining - 1;
+    final consecutiveIndex = max(0, task.retries - nextRemaining - 1);
+    final rawMs =
+        config.firstRetryDelay.inMilliseconds *
+        (1 << min(consecutiveIndex, 16));
+    final cappedMs = min(rawMs, config.maxRetryDelay.inMilliseconds);
+    final jitteredMs = config.jitter > 0.0
+        ? (cappedMs *
+                  (jitterFactorOverride ??
+                      (1.0 +
+                          ((_retryJitterRandom.nextDouble() * 2.0 - 1.0) *
+                              config.jitter))))
+              .round()
+        : cappedMs;
+    final delay = Duration(milliseconds: max(1000, jitteredMs));
+    return (
+      willRetry: true,
+      nextRetriesRemaining: nextRemaining,
+      delay: delay,
+      highWaterMarkBytes: madeProgress ? durableBytes : highWaterMarkBytes,
+      totalRetriesUsed: totalRetriesUsed + 1,
+    );
+  }
+
+  /// Returns whether [task] will be retried on a `.failed` status update.
+  Future<bool> willRetryTask(Task task) async {
+    if (handlesRetriesNatively || task.retries <= 0) {
+      return false;
+    }
+    if (task.options?.retryConfig == null) {
+      return task.retriesRemaining > 0;
+    }
+    final resumeData = await getResumeData(task.taskId);
+    final durableBytes = resumeData?.requiredStartByte ?? 0;
+    final state =
+        _retryProgressStates[task.taskId] ??
+        (highWaterMarkBytes: 0, totalRetriesUsed: 0);
+    return evaluateRetry(
+      task: task,
+      durableBytes: durableBytes,
+      highWaterMarkBytes: state.highWaterMarkBytes,
+      totalRetriesUsed: state.totalRetriesUsed,
+    ).willRetry;
   }
 
   /// Process status update coming from Downloader and emit to listener
@@ -931,55 +1175,94 @@ abstract base class BaseDownloader {
     // has retriesRemaining > 0: those are always sent here, and are
     // intercepted to hold the task and reschedule in the near future
     final task = update.task;
-    if (update.status == TaskStatus.failed && task.retriesRemaining > 0) {
-      _emitStatusUpdate(TaskStatusUpdate(task, TaskStatus.waitingToRetry));
-      _emitProgressUpdate(TaskProgressUpdate(task, progressWaitingToRetry));
-      task.decreaseRetriesRemaining();
-      tasksWaitingToRetry.add(task);
-      final waitTime = Duration(
-        seconds: 2 << min(task.retries - task.retriesRemaining - 1, 8),
-      );
-      log.finer(
-        'TaskId ${task.taskId} failed, waiting ${waitTime.inSeconds}'
-        ' seconds before retrying. ${task.retriesRemaining}'
-        ' retries remaining',
-      );
-      Future.delayed(waitTime, () async {
-        // after delay, resume or enqueue task again if it's still waiting
-        if (tasksWaitingToRetry.remove(task)) {
-          if (!((await getResumeData(task.taskId) != null &&
-                  await resume(task)) ||
-              await enqueue(task))) {
-            log.warning(
-              'Could not resume/enqueue taskId ${task.taskId} after retry timeout',
-            );
-            _clearPauseResumeInfo(task);
-            _emitStatusUpdate(
-              TaskStatusUpdate(
-                task,
-                TaskStatus.failed,
-                TaskException(
-                  'Could not resume/enqueue taskId${task.taskId} after retry timeout',
-                ),
-              ),
-            );
-            _emitProgressUpdate(TaskProgressUpdate(task, progressFailed));
-          }
-        }
-      });
+    if (!handlesRetriesNatively &&
+        update.status == TaskStatus.failed &&
+        task.retries > 0) {
+      if (task.options?.retryConfig == null && task.retriesRemaining <= 0) {
+        _handleNormalStatusUpdate(update);
+        return;
+      }
+      unawaited(_processFailedTaskForRetry(update));
     } else {
-      // normal status update
+      _handleNormalStatusUpdate(update);
+    }
+  }
+
+  Future<void> _processFailedTaskForRetry(TaskStatusUpdate update) async {
+    final task = update.task;
+    final resumeData = await getResumeData(task.taskId);
+    final durableBytes = resumeData?.requiredStartByte ?? 0;
+    final state =
+        _retryProgressStates[task.taskId] ??
+        (highWaterMarkBytes: 0, totalRetriesUsed: 0);
+    final decision = evaluateRetry(
+      task: task,
+      durableBytes: durableBytes,
+      highWaterMarkBytes: state.highWaterMarkBytes,
+      totalRetriesUsed: state.totalRetriesUsed,
+    );
+    if (!decision.willRetry) {
+      _retryProgressStates.remove(task.taskId);
+      _handleNormalStatusUpdate(update);
+      return;
+    }
+    _retryProgressStates[task.taskId] = (
+      highWaterMarkBytes: decision.highWaterMarkBytes,
+      totalRetriesUsed: decision.totalRetriesUsed,
+    );
+    _emitStatusUpdate(TaskStatusUpdate(task, TaskStatus.waitingToRetry));
+    _emitProgressUpdate(TaskProgressUpdate(task, progressWaitingToRetry));
+    task.retriesRemaining = decision.nextRetriesRemaining;
+    tasksWaitingToRetry.add(task);
+    final waitTime = decision.delay;
+    log.finer(
+      'TaskId ${task.taskId} failed, waiting ${waitTime.inSeconds}'
+      ' seconds before retrying. ${task.retriesRemaining}'
+      ' retries remaining',
+    );
+    Future.delayed(waitTime, () async {
+      // after delay, resume or enqueue task again if it's still waiting
+      if (tasksWaitingToRetry.remove(task)) {
+        if (!((await getResumeData(task.taskId) != null &&
+                await resume(task)) ||
+            await enqueue(task))) {
+          _retryProgressStates.remove(task.taskId);
+          log.warning(
+            'Could not resume/enqueue taskId ${task.taskId} after retry timeout',
+          );
+          _clearPauseResumeInfo(task);
+          _emitStatusUpdate(
+            TaskStatusUpdate(
+              task,
+              TaskStatus.failed,
+              TaskException(
+                'Could not resume/enqueue taskId${task.taskId} after retry timeout',
+              ),
+            ),
+          );
+          _emitProgressUpdate(TaskProgressUpdate(task, progressFailed));
+        }
+      }
+    });
+  }
+
+  void _handleNormalStatusUpdate(TaskStatusUpdate update) {
+    final task = update.task;
+    if (update.status.isFinalState) {
+      _retryProgressStates.remove(task.taskId);
+    }
+    if (!handlesResumeNatively) {
       if (update.status == TaskStatus.paused) {
         setPausedTask(task);
       }
       if (update.status.isFinalState) {
         _clearPauseResumeInfo(task);
       }
-      if (update.status.isFinalState || update.status == TaskStatus.paused) {
-        notifyTaskQueues(task);
-      }
-      _emitStatusUpdate(update);
     }
+    if (update.status.isFinalState || update.status == TaskStatus.paused) {
+      notifyTaskQueues(task);
+    }
+    _emitStatusUpdate(update);
   }
 
   /// Process progress update coming from Downloader to client listener
@@ -1191,13 +1474,18 @@ abstract base class BaseDownloader {
     int expectedFileSize,
     TaskException? taskException,
   ) async {
-    if (trackedGroups.contains(null) || trackedGroups.contains(task.group)) {
+    if (isGroupTracked(task.group)) {
       if (status == null && progress != null) {
         // update existing record with progress only (provided it's not 'paused')
         final existingRecord = await database.recordForId(task.taskId);
         if (existingRecord != null && progress != progressPaused) {
           await database.updateRecord(
-            existingRecord.copyWith(progress: progress),
+            existingRecord.copyWith(
+              progress: progress,
+              expectedFileSize: expectedFileSize > 0
+                  ? expectedFileSize
+                  : existingRecord.expectedFileSize,
+            ),
           );
         }
         return;
@@ -1214,23 +1502,24 @@ abstract base class BaseDownloader {
           .paused => progressPaused,
         };
       }
-      if (status != TaskStatus.paused) {
-        await database.updateRecord(
-          TaskRecord(task, status!, progress!, expectedFileSize, taskException),
-        );
-      } else {
-        // if paused, don't modify the stored progress
-        final existingRecord = await database.recordForId(task.taskId);
-        await database.updateRecord(
-          TaskRecord(
-            task,
-            status!,
-            existingRecord?.progress ?? 0,
-            expectedFileSize,
-            taskException,
-          ),
-        );
-      }
+      final existingRecord =
+          status == TaskStatus.paused || expectedFileSize <= 0
+          ? await database.recordForId(task.taskId)
+          : null;
+      final resolvedExpectedFileSize = expectedFileSize > 0
+          ? expectedFileSize
+          : existingRecord?.expectedFileSize ?? expectedFileSize;
+      await database.updateRecord(
+        TaskRecord(
+          task,
+          status!,
+          status == TaskStatus.paused
+              ? (existingRecord?.progress ?? 0)
+              : progress!,
+          resolvedExpectedFileSize,
+          taskException,
+        ),
+      );
     }
   }
 
@@ -1255,17 +1544,28 @@ abstract base class BaseDownloader {
     groupTransferNotificationTapCallbacks.clear();
     notificationConfigs.clear();
     trackedGroups.clear();
+    trackedGroupPrefixes.clear();
     canResumeTask.clear();
-    unawaited(
-      removeResumeData().catchError((e) {
-        log.fine('Error removing resume data in destroy: $e');
-      }),
-    );
-    unawaited(
-      removePausedTask().catchError((e) {
-        log.fine('Error removing paused task in destroy: $e');
-      }),
-    );
+    if (!handlesResumeNatively) {
+      unawaited(
+        removeResumeData().catchError((e) {
+          log.fine('Error removing resume data in destroy: $e');
+        }),
+      );
+      unawaited(
+        removePausedTask().catchError((e) {
+          log.fine('Error removing paused task in destroy: $e');
+        }),
+      );
+    }
+    if (_storage case final LocalStorePersistentStorage localStorage
+        when localStorage.isInitialized) {
+      unawaited(
+        localStorage.clearCache().catchError((e) {
+          log.fine('Error clearing localstore cache in destroy: $e');
+        }),
+      );
+    }
     resetUpdatesStreamController();
   }
 }

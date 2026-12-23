@@ -2,7 +2,9 @@
 
 A robust, multi-platform background file transfer plugin for Flutter supporting background downloads, uploads, and data tasks across iOS, Android, MacOS, Windows, and Linux.
 
-Uses native `URLSession` on iOS and MacOS, and `DownloadWorker` (WorkManager) / `JobService` (UIDT) on Android, ensuring transfers continue even when your app is in the background or terminated by the OS.
+Uses native `URLSession` on iOS, `WorkManager` (`TaskWorker`) / `JobScheduler` (`UIDTJobService`) on Android, and Dart isolates on desktop (macOS, Windows, Linux). On iOS and Android, transfers continue even when your app is in the background or terminated by the OS.
+
+The package also includes **opt-in** (tree-shaken unless explicitly imported) protocol support for [**HLS** (`.m3u8`)](doc/logical_tasks.md#31-hls-m3u8-streams) and [**MPEG-DASH** (`.mpd`)](doc/logical_tasks.md#32-mpeg-dash-mpd-streams) adaptive downloads, as well as [**TUS (`1.0.0`)**](doc/logical_tasks.md#41-tus-100-resumable-uploads), [**AWS S3 & S3-compatible Multipart**](doc/logical_tasks.md#42-aws-s3--s3-compatible-multipart-uploads), and [**Google Cloud Storage Resumable**](doc/logical_tasks.md#43-google-cloud-storage-resumable-uploads) uploads. Developers can also implement custom multi-step background protocols purely in Dart using [`LogicalTask`](doc/logical_tasks.md), run scheduled or chained background Dart jobs with [`CallbackTask`](doc/logical_tasks.md#5-scheduled--background-dart-callbacks-callbacktask), and compose workflows through [task chaining](doc/lifecycle.md#chaining--dependent-tasks-startaftertaskids).
 
 ---
 
@@ -50,6 +52,8 @@ print('Downloaded to: ${file.path}');
 - **Notification Tap Integration**: React directly to user notification taps per transfer via `transfer.notificationTapNotifier` or open downloaded files automatically with `tapOpensFile: true`.
 - **Scoping & Isolation**: Modularize downloads in plugins or sub-features with isolated namespaces using [`FileDownloader.scoped('my_feature')`](doc/transfers.md#7-scoping-with-filedownloaderscoped).
 - **Network Resilience**: Automatic offline holding and resume, plus configurable stall detection (`stallTimeout`).
+- **Extensible Logical Tasks (HLS, MPEG-DASH, TUS, S3, GCS & CallbackTask)**: Build multi-step background protocols purely in Dart via [`LogicalTask`](doc/logical_tasks.md), including opt-in HLS (`.m3u8`), MPEG-DASH (`.mpd`), TUS (`tus.dart`), AWS S3 Multipart (`s3.dart`), Google Cloud Storage Resumable (`gcs.dart`), and scheduled/background Dart callbacks ([`CallbackTask`](doc/logical_tasks.md#5-scheduled--background-dart-callbacks-callbacktask) with `TaskOptions.earliestStartTime`).
+- **Scheduled & Dependent Task Chaining**: Defer tasks with `TaskOptions.earliestStartTime`, or chain multi-step workflows (fan-in, cleanup callbacks, failure handlers) with [`TaskOptions.startAfterTaskIds` & `startAfterRequires`](doc/lifecycle.md#chaining--dependent-tasks-startaftertaskids).
 
 See the **[Transfers Guide](doc/transfers.md)** for complete details and examples.
 
@@ -116,11 +120,12 @@ Check the **[Topic Index](doc/topic_index.md)** or specific guides:
 * **[Transfers & High-Level API](doc/transfers.md)**: `Transfer` handles, reactive notifiers, UI widgets, batches, and scoping.
 * **[Downloads](doc/downloads.md)**: Normal and parallel chunked downloads.
 * **[Uploads](doc/uploads.md)**: Multipart, binary, and multi-file uploads.
+* **[Logical Tasks (HLS, DASH, TUS, S3, GCS & CallbackTask)](doc/logical_tasks.md)**: Pure-Dart multi-step protocol extensions and opt-in HLS, MPEG-DASH, TUS, S3 Multipart, GCS Resumable, and scheduled `CallbackTask` execution.
 * **[Notifications](doc/notifications.md)**: Native progress and completion notifications.
 * **[Database & Central Monitoring](doc/database.md)**: Event streams, callbacks, and persistent database tracking.
 * **[Status & Progress Updates](doc/status_updates.md)**: Status lifecycles and progress events.
 * **[File Storage & Locations](doc/storage.md)**: Scoped storage, app directories, moving files to Photos/Downloads.
-* **[Lifecycle & Queue Management](doc/lifecycle.md)**: Pausing, resuming, canceling, task queues, holding queues, and auth callbacks.
+* **[Lifecycle & Queue Management](doc/lifecycle.md)**: Pausing, resuming, canceling, scheduled execution (`earliestStartTime`), dependent task chaining (`startAfterTaskIds`), holding queues, custom task queues, and auth callbacks.
 * **[Permissions](doc/permissions.md)**: Android & iOS permissions setup.
 * **[Server Requests & Cookies](doc/requests.md)**: Immediate HTTP requests and cookie handling.
 * **[Optional Parameters](doc/parameters.md)**: Headers, retries, priority, metadata, hints, and timeouts.
@@ -134,10 +139,10 @@ Check the **[Topic Index](doc/topic_index.md)** or specific guides:
 No setup is required for Windows or Linux.
 
 ### Android
-Requires Kotlin 2.1.0 or above. For modern Flutter projects, ensure your `android/settings.gradle` has:
+Requires Kotlin 2.3.20 or above. For modern Flutter projects, ensure your `android/settings.gradle` has:
 ```gradle
 plugins {
-    id "org.jetbrains.kotlin.android" version "2.1.0" apply false
+    id "org.jetbrains.kotlin.android" version "2.3.20" apply false
 }
 ```
 
@@ -156,6 +161,6 @@ Add the client network entitlement to `macos/Runner/DebugProfile.entitlements` a
 ## Platform Notes & Limitations
 
 * **iOS**: Minimum iOS 14.0. Background transfers must complete within the system resource timeout (defaults to 4 hours, configurable via [CONFIG.md](doc/CONFIG.md)).
-* **Android**: Minimum API 21. Standard background tasks are limited to 9 minutes by WorkManager. To allow longer downloads, set `allowPause: true` (or `TransferHint.largeFile` / `userInitiated`), which automatically resumes across 9-minute cycles, or set `priority: 0` on Android 14+ to use UIDT (see [parameters.md](doc/parameters.md#priority)).
+* **Android**: Minimum API 23. Standard background tasks are limited to 9 minutes by WorkManager. To allow longer downloads, set `allowPause: true` (or `TransferHint.largeFile` / `userInitiated`), which automatically resumes across 9-minute cycles, or set `priority: 0` on Android 14+ to use UIDT (see [parameters.md](doc/parameters.md#priority)).
 * **Redirects**: HTTP redirects are followed automatically. Desktop platforms (macOS, Windows, Linux) and foreground server requests follow up to 10 redirects. Mobile platforms follow native platform defaults (iOS allows up to 16, Android allows up to 20).
 * **OS Termination**: If the user forcefully swipes the app away from the iOS App Switcher or Android Recents, the OS may terminate background transfers without notification.

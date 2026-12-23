@@ -4,6 +4,8 @@ package com.bbflight.background_downloader
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
@@ -18,6 +20,7 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.encoding.decodeStructure
 import kotlinx.serialization.encoding.encodeStructure
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.net.MalformedURLException
 import java.net.URL
@@ -65,16 +68,42 @@ class UpdatesSerializer : EnumAsIntSerializer<Updates>(
 )
 
 /**
+ * Internal options attached to a sub-task spawned by a [LogicalTask]
+ */
+@OptIn(InternalSerializationApi::class)
+@Serializable
+data class SubTaskOptions(
+    val parentTaskId: String,
+    val progressWeight: Double? = null
+)
+
+/**
  * Holds various options related to the task that are not included in the
  * task's properties, as they are rare
  */
 @OptIn(InternalSerializationApi::class)
 @Serializable
+data class RetryConfig(
+    val resetRetriesOnProgress: Boolean = true,
+    val minProgressBytes: Long = 1L shl 20,
+    val maxTotalRetries: Int = 25,
+    val firstRetryDelayMs: Long = 2000L,
+    val maxRetryDelayMs: Long = 512000L,
+    val jitter: Double = 0.0
+)
+
+@OptIn(InternalSerializationApi::class)
+@Serializable
 class TaskOptions(
-    private val beforeTaskStartRawHandle: Long?,
-    private val onTaskStartRawHandle: Long?,
-    private val onTaskFinishedRawHandle: Long?,
-    var auth: Auth?
+    private val beforeTaskStartRawHandle: Long? = null,
+    private val onTaskStartRawHandle: Long? = null,
+    private val onTaskFinishedRawHandle: Long? = null,
+    var auth: Auth? = null,
+    val subTaskOptions: SubTaskOptions? = null,
+    val earliestStartTime: Long? = null,
+    val startAfterTaskIds: List<String>? = null,
+    val startAfterRequires: Int? = null,
+    val retryConfig: RetryConfig? = null
 ) {
 
     fun hasBeforeStartCallback(): Boolean = beforeTaskStartRawHandle != null
@@ -82,6 +111,19 @@ class TaskOptions(
     fun hasOnStartCallback(): Boolean = onTaskStartRawHandle != null
 
     fun hasOnFinishCallback(): Boolean = onTaskFinishedRawHandle != null
+
+    fun withSubTaskOptions(subTaskOptions: SubTaskOptions?): TaskOptions =
+        TaskOptions(
+            beforeTaskStartRawHandle = beforeTaskStartRawHandle,
+            onTaskStartRawHandle = onTaskStartRawHandle,
+            onTaskFinishedRawHandle = onTaskFinishedRawHandle,
+            auth = auth,
+            subTaskOptions = subTaskOptions,
+            earliestStartTime = earliestStartTime,
+            startAfterTaskIds = startAfterTaskIds,
+            startAfterRequires = startAfterRequires,
+            retryConfig = retryConfig
+        )
 }
 
 /**
@@ -91,9 +133,10 @@ class TaskOptions(
  * of task this is
  */
 @Suppress("SameParameterValue")
-@OptIn(InternalSerializationApi::class)
+@OptIn(InternalSerializationApi::class, ExperimentalSerializationApi::class)
 @Serializable
 class Task(
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val taskId: String = "${Random.nextInt().absoluteValue}",
     val url: String,
     val urls: List<String> = listOf(),
@@ -117,11 +160,14 @@ class Task(
     val priority: Int = 5,
     val metaData: String = "",
     val displayName: String = "",
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val creationTime: Long = System.currentTimeMillis(), // untouched, so kept as integer on Android side
     val options: TaskOptions? = null,
     val transferHints: List<Int>? = null,
     val stallTimeout: Long? = null,
-    val taskType: String
+    val taskType: String,
+    val protocol: String? = null,
+    val protocolData: JsonObject? = null
 ) {
 
     /**
@@ -154,7 +200,9 @@ class Task(
         options: TaskOptions? = null,
         transferHints: List<Int>? = null,
         stallTimeout: Long? = null,
-        taskType: String? = null
+        taskType: String? = null,
+        protocol: String? = null,
+        protocolData: JsonObject? = null
     ): Task {
         return Task(
             taskId = taskId ?: this.taskId,
@@ -184,7 +232,9 @@ class Task(
             options = options ?: this.options,
             transferHints = transferHints ?: this.transferHints,
             stallTimeout = stallTimeout ?: this.stallTimeout,
-            taskType = taskType ?: this.taskType
+            taskType = taskType ?: this.taskType,
+            protocol = protocol ?: this.protocol,
+            protocolData = protocolData ?: this.protocolData
         )
     }
 
@@ -220,9 +270,37 @@ class Task(
         return taskType == "MultiUploadTask"
     }
 
+    /** True if this task is a UriDownloadTask or UriUploadTask */
+    fun isUriTask(): Boolean {
+        return taskType == "UriDownloadTask" || taskType == "UriUploadTask"
+    }
+
     /** True if this task is a DataTask */
     fun isDataTask(): Boolean {
         return taskType == "DataTask"
+    }
+
+    /** True if this task is a LogicalTask */
+    fun isLogicalTask(): Boolean {
+        return taskType == "LogicalTask"
+    }
+
+    /** Returns the parent LogicalTask ID if this is a logical sub-task, else null */
+    fun logicalParentId(): String? {
+        return options?.subTaskOptions?.parentTaskId
+    }
+
+    /** Returns the parent ParallelDownloadTask ID if this is a chunk task, else null */
+    fun chunkParentId(): String? {
+        if (group != TaskRunner.chunkGroup || metaData.isEmpty()) return null
+        return runCatching {
+            bdJson.decodeFromString<ChunkTaskMetaData>(metaData).parentTaskId
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    /** Returns the composite parent ID for either a logical sub-task or a parallel chunk task */
+    fun compositeParentId(): String? {
+        return logicalParentId() ?: chunkParentId()
     }
 
 
@@ -238,11 +316,34 @@ class Task(
         if (isMultiUploadTask() && withFilename == null) {
             return ""
         }
-        val filenameToUse = withFilename ?: filename
+        if (isUriTask() && withFilename == null) {
+            val (unpackedFilename, unpackedUri) = UriUtils.unpack(filename)
+            if (unpackedFilename.isNullOrEmpty() && unpackedUri?.scheme == "file") {
+                val uriPath = unpackedUri.path
+                if (!uriPath.isNullOrEmpty()) {
+                    return uriPath
+                }
+            }
+        }
+        val rawFilename = withFilename ?: if (isUriTask()) {
+            UriUtils.unpack(filename).first ?: ""
+        } else {
+            filename
+        }
+        val safeFilename = if (rawFilename == "?") rawFilename else sanitizeFilename(rawFilename).ifEmpty {
+            throw SecurityException("Invalid filename: $rawFilename")
+        }
+        val cleanDirectory = directory.replaceFirst(Regex("""^[/\\]+"""), "")
         val baseDirPath = baseDirPath(context, baseDirectory)
             ?: throw IllegalStateException("External storage is requested but not available")
-        return if (directory.isEmpty()) "$baseDirPath/${filenameToUse}" else
-            "$baseDirPath/${directory}/${filenameToUse}"
+        val resolvedPath = if (cleanDirectory.isEmpty()) "$baseDirPath/$safeFilename" else
+            "$baseDirPath/$cleanDirectory/$safeFilename"
+        if (baseDirectory != BaseDirectory.root &&
+            !isFileWithinDirectory(File(resolvedPath), File(baseDirPath))
+        ) {
+            throw SecurityException("Task filePath escapes baseDirectory: $resolvedPath")
+        }
+        return resolvedPath
     }
 
     /**
@@ -298,8 +399,13 @@ class Task(
 
         // start of main method
         val suggestedFilename = suggestFilename(responseHeaders, url)
+        val resolvedFilename = when {
+            suggestedFilename.isNotEmpty() -> suggestedFilename
+            this.filename == "?" -> "${java.security.SecureRandom().nextInt(Int.MAX_VALUE)}"
+            else -> this.filename
+        }
         return taskWithUniqueFilename(
-            this.copyWith(filename = if (suggestedFilename.isNotEmpty()) suggestedFilename else this.filename),
+            this.copyWith(filename = resolvedFilename),
             unique
         )
     }
@@ -327,8 +433,10 @@ class Task(
                 // for Uri, keep the Uri string
                 result.add(Triple(fileFields[i], filenameOrPathOrUriString, mimeTypes[i]))
             } else {
-                // For filePath, check if full path or construct it
-                if (File(filenameOrPathOrUriString).exists()) {
+                // Only treat explicit absolute paths as full paths; relative names always resolve
+                // against baseDirectory and directory (never process CWD).
+                val candidateFile = File(filenameOrPathOrUriString)
+                if (candidateFile.isAbsolute && candidateFile.exists()) {
                     result.add(Triple(fileFields[i], filenameOrPathOrUriString, mimeTypes[i]))
                 } else {
                     result.add(
@@ -363,7 +471,7 @@ class Task(
 
 
     override fun toString(): String {
-        return "Task(taskId='$taskId', url='$url', filename='$filename', headers=$headers, httpRequestMethod=$httpRequestMethod, post=$post, fileField='$fileField', mimeType='$mimeType', fields=$fields, directory='$directory', baseDirectory=$baseDirectory, group='$group', updates=$updates, requiresWiFi=$requiresWiFi, retries=$retries, retriesRemaining=$retriesRemaining, allowPause=$allowPause, priority=$priority, metaData='$metaData', displayName='$displayName', creationTime=$creationTime, options=$options, transferHints=$transferHints, stallTimeout=$stallTimeout, taskType='$taskType')"
+        return "Task(taskId='$taskId', url='${redactUrl(url)}', filename='$filename', headers=${redactMapValues(headers)}, httpRequestMethod=$httpRequestMethod, post=${if (post == null) "null" else "not null"}, fileField='$fileField', mimeType='$mimeType', fields=${redactMapValues(fields)}, directory='$directory', baseDirectory=$baseDirectory, group='$group', updates=$updates, requiresWiFi=$requiresWiFi, retries=$retries, retriesRemaining=$retriesRemaining, allowPause=$allowPause, priority=$priority, metaData='$metaData', displayName='$displayName', creationTime=$creationTime, options=${if (options == null) "null" else "TaskOptions(...)"}, transferHints=$transferHints, stallTimeout=$stallTimeout, taskType='$taskType')"
     }
 
     /**
@@ -424,12 +532,12 @@ class TaskStatusSerializer : EnumAsIntSerializer<TaskStatus>(
 data class TaskStatusUpdate(
     val task: Task,
     val taskStatus: TaskStatus,  // note Dart field name is 'status'
-    val exception: TaskException?,
-    val responseBody: String?,
-    val responseStatusCode: Int?,
-    val responseHeaders: Map<String, String>?,
-    val mimeType: String?,
-    val charSet: String?
+    val exception: TaskException? = null,
+    val responseBody: String? = null,
+    val responseStatusCode: Int? = null,
+    val responseHeaders: Map<String, String>? = null,
+    val mimeType: String? = null,
+    val charSet: String? = null
 ) {
 
     /**
@@ -470,8 +578,8 @@ data class TaskProgressUpdate(val task: Task, val progress: Double, val expected
 data class ResumeData(
     val task: Task,
     val data: String,
-    val requiredStartByte: Long,
-    val eTag: String?
+    val requiredStartByte: Long = 0L,
+    val eTag: String? = null
 )
 
 /**

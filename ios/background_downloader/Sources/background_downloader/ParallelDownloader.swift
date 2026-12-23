@@ -10,39 +10,89 @@ import os.log
 
 let chunkGroup = "chunk"
 
-func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: URLRequest, resumeData: String) async -> Bool
+func scheduleParallelDownload(
+    task: Task,
+    taskDescription: String,
+    baseRequest: URLRequest,
+    resumeData: String,
+    skipEnqueuedStatusUpdate: Bool = false
+) async -> Bool
 {
     let isResume = !resumeData.isEmpty
-    let parallelDownload = ParallelDownloader(task: task)
     if !isResume {
-        return await withCheckedContinuation { continuation in
-            let dataTask = URLSession.shared.dataTask(with: baseRequest) { (data, response, error) in
-                if let httpResponse = response as? HTTPURLResponse, error == nil {
-                    if httpResponse.statusCode == 404 {
-                        os_log("URL not found for taskId %@", log: log, type: .info, task.taskId)
-                    }
-                    else if !parallelDownload.start(responseStatusCode: httpResponse.statusCode, contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1, responseHeaders: httpResponse.allHeaderFields ) {
-                        os_log("Cannot chunk or enqueue download", log: log, type: .info)
-                    } else {
-                        if BDPlugin.holdingQueue?.enqueuedTaskIds.contains(task.taskId) != true {
-                            // only send .enqueued if we didn't already do that when
-                            // enqueueing with the holdingQueue
-                            processStatusUpdate(task: task, status: TaskStatus.enqueued)
-                        }
-                        continuation.resume(returning: true)
-                        return
-                    }
-                } else {
-                    os_log("Error making HEAD request for taskId %@", log: log, type: .info, task.taskId)
-                }
-                continuation.resume(returning: false)
+        var effectiveTask = task
+        var request = baseRequest
+        if effectiveTask.options?.hasBeforeStartCallback() == true {
+            if let statusUpdate = await invokeBeforeTaskStartCallback(task: effectiveTask) {
+                os_log("TaskId %@ interrupted by beforeTaskStart callback", log: log, type: .info, effectiveTask.taskId)
+                processStatusUpdate(task: effectiveTask,
+                                    status: statusUpdate.taskStatus,
+                                    taskException: statusUpdate.exception,
+                                    responseBody: statusUpdate.responseBody,
+                                    responseHeaders: statusUpdate.responseHeaders,
+                                    responseStatusCode: statusUpdate.responseStatusCode,
+                                    suppressRetry: true)
+                return true
             }
-            dataTask.priority = 1 - Float(task.priority) / 10
+        }
+        if effectiveTask.options?.hasOnStartCallback() == true || effectiveTask.options?.auth != nil {
+            let (modifiedTask, taskWasModified) = await UrlSessionDelegate.instance.getModifiedTask(task: effectiveTask)
+            if taskWasModified {
+                guard let modifiedUrl = validateUrl(modifiedTask) else {
+                    os_log("Invalid url in modified parallel download task", log: log, type: .info)
+                    return false
+                }
+                effectiveTask = modifiedTask
+                var updatedRequest = URLRequest(url: modifiedUrl)
+                if let existingHeaders = request.allHTTPHeaderFields {
+                    for (key, value) in existingHeaders {
+                        updatedRequest.setValue(value, forHTTPHeaderField: key)
+                    }
+                }
+                for (key, value) in effectiveTask.headers {
+                    updatedRequest.setValue(value, forHTTPHeaderField: key)
+                }
+                updatedRequest.httpMethod = request.httpMethod
+                updatedRequest.allowsCellularAccess = request.allowsCellularAccess
+                request = updatedRequest
+            }
+        }
+        let finalTask = effectiveTask
+        let parallelDownload = ParallelDownloader(task: finalTask)
+        let session = UrlSessionDelegate.createConfiguredForegroundSession()
+        return await withCheckedContinuation { continuation in
+            let dataTask = session.dataTask(with: request) { (data, response, error) in
+                _Concurrency.Task {
+                    if let httpResponse = response as? HTTPURLResponse, error == nil {
+                        if httpResponse.statusCode == 404 {
+                            os_log("URL not found for taskId %@", log: log, type: .info, finalTask.taskId)
+                        } else if !(await parallelDownload.start(
+                            responseStatusCode: httpResponse.statusCode,
+                            contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1,
+                            responseHeaders: httpResponse.allHeaderFields
+                        )) {
+                            os_log("Cannot chunk or enqueue download", log: log, type: .info)
+                        } else {
+                            if !skipEnqueuedStatusUpdate {
+                                processStatusUpdate(task: finalTask, status: TaskStatus.enqueued)
+                            }
+                            continuation.resume(returning: true)
+                            return
+                        }
+                    } else {
+                        os_log("Error making HEAD request for taskId %@", log: log, type: .info, finalTask.taskId)
+                    }
+                    continuation.resume(returning: false)
+                }
+            }
+            dataTask.priority = 1 - Float(finalTask.priority) / 10
             dataTask.resume()
+            session.finishTasksAndInvalidate()
         }
     } else {
         // resume
-        return parallelDownload.resume(resumeData: resumeData)
+        let parallelDownload = ParallelDownloader(task: task)
+        return await parallelDownload.resume(resumeData: resumeData)
     }
 }
 
@@ -67,10 +117,37 @@ func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: 
  / Similarly, pause and cancel commands are sent to all chunk tasks before
  / updating the status of the parent ParallelDownloadTask
  */
-public class ParallelDownloader: NSObject {
+public class ParallelDownloader: NSObject, @unchecked Sendable {
     // downloads is the list of active parallel downloads, used to route child
     // status and progress updates
-    static var downloads: [String : ParallelDownloader] = [:] // keyed by parentTask.taskId
+    private static let downloadsLock = NSLock()
+    private static var _downloads: [String : ParallelDownloader] = [:] // keyed by parentTask.taskId
+
+    static func getDownload(for taskId: String) -> ParallelDownloader? {
+        downloadsLock.withLock { _downloads[taskId] }
+    }
+
+    static func setDownload(_ downloader: ParallelDownloader, for taskId: String) {
+        downloadsLock.withLock { _downloads[taskId] = downloader }
+    }
+
+    static func removeDownload(for taskId: String) {
+        _ = downloadsLock.withLock { _downloads.removeValue(forKey: taskId) }
+    }
+
+    static func allDownloads(group: String? = nil) -> [ParallelDownloader] {
+        downloadsLock.withLock {
+            _downloads.values.filter { group == nil || $0.parentTask.group == group }
+        }
+    }
+
+    static func allTasks(group: String? = nil) -> [Task] {
+        allDownloads(group: group).map { $0.parentTask }
+    }
+
+    private let stateLock = NSLock()
+    private var isFinished = false
+    private var isPausedOrFinishing = false
     var parentTask: Task
     var chunks: [Chunk] = []
     var parallelDownloadContentLength: Int64 = 0
@@ -91,7 +168,7 @@ public class ParallelDownloader: NSObject {
     /// the content length and header fields
     ///
     /// Returns false if start was unsuccessful
-    public func start(responseStatusCode: Int, contentLengthFromHeader: Int64, responseHeaders: [AnyHashable: Any]) -> Bool {
+    public func start(responseStatusCode: Int, contentLengthFromHeader: Int64, responseHeaders: [AnyHashable: Any]) async -> Bool {
         if !(200...206).contains(responseStatusCode) {
             os_log("TaskId %@ returned response code %d", log: log, type: .info, parentTask.taskId, responseStatusCode)
             return false
@@ -119,20 +196,24 @@ public class ParallelDownloader: NSObject {
             return false
         }
         extractContentType(responseHeaders: responseHeaders, task: self.parentTask)
-        ParallelDownloader.downloads[parentTask.taskId] = self
+        ParallelDownloader.setDownload(self, for: parentTask.taskId)
         chunks = createChunks(task: parentTask, contentLength: parallelDownloadContentLength)
-        let success = !chunks.isEmpty && enqueueChunkTasks()
-        if !success {
-            ParallelDownloader.downloads.removeValue(forKey: parentTask.taskId)
+        let enqueued: Bool
+        if chunks.isEmpty {
+            enqueued = false
+        } else {
+            enqueued = await enqueueChunkTasks()
         }
-        return success
+        if enqueued {
+            processCanResume(task: parentTask, taskCanResume: parentTask.allowPause)
+        } else {
+            ParallelDownloader.removeDownload(for: parentTask.taskId)
+        }
+        return enqueued
     }
     
-    /// resume: reconstruct [chunks] and wait for all chunk tasks to complete.
-    /// The Dart side will resume each chunk task, so we just wait for the
-    /// completer to complete
-    func resume(resumeData: String) -> Bool {
-        ParallelDownloader.downloads[parentTask.taskId] = self
+    /// resume: reconstruct [chunks] and enqueue non-complete chunk tasks natively
+    func resume(resumeData: String) async -> Bool {
         let decoder = JSONDecoder()
         guard
             let chunkList = try? decoder.decode([Chunk].self, from: resumeData.data(using: .utf8)!)
@@ -140,11 +221,47 @@ public class ParallelDownloader: NSObject {
             os_log("Could not decode resumeData for taskid %@", log: log, type: .info, parentTask.taskId)
             return false
         }
-        chunks = chunkList
-        parallelDownloadContentLength = chunks.reduce(0, { partialResult, chunk in
-            partialResult + chunk.toByte - chunk.fromByte + 1
-        })
-        lastTaskStatus = .paused
+        for chunk in chunkList where chunk.status != .complete {
+            chunk.status = .paused
+        }
+        stateLock.withLock {
+            chunks = chunkList
+            parallelDownloadContentLength = chunks.reduce(0, { partialResult, chunk in
+                partialResult + chunk.toByte - chunk.fromByte + 1
+            })
+            lastTaskStatus = .paused
+        }
+        ParallelDownloader.setDownload(self, for: parentTask.taskId)
+        processCanResume(task: parentTask, taskCanResume: parentTask.allowPause)
+        var enqueuedChunkIds = [String]()
+        for chunk in chunkList where chunk.status != .complete {
+            let chunkResumeData = TaskCoordinator.shared.getResumeData(taskId: chunk.task.taskId)?.data ?? ""
+            guard let chunkTaskJson = jsonStringFor(task: chunk.task) else {
+                if !enqueuedChunkIds.isEmpty {
+                    _ = await TaskCoordinator.shared.cancel(taskIds: enqueuedChunkIds)
+                }
+                ParallelDownloader.removeDownload(for: parentTask.taskId)
+                return false
+            }
+            let ok = await TaskCoordinator.shared.enqueue(
+                taskJsonString: chunkTaskJson,
+                decodedTask: chunk.task,
+                notificationConfigJsonString: nil,
+                resumeDataAsBase64String: chunkResumeData,
+                isResume: !chunkResumeData.isEmpty,
+                bypassHoldingQueue: true,
+                skipEnqueuedStatusUpdate: true
+            )
+            if ok {
+                enqueuedChunkIds.append(chunk.task.taskId)
+            } else {
+                if !enqueuedChunkIds.isEmpty {
+                    _ = await TaskCoordinator.shared.cancel(taskIds: enqueuedChunkIds)
+                }
+                ParallelDownloader.removeDownload(for: parentTask.taskId)
+                return false
+            }
+        }
         return true
     }
     
@@ -154,37 +271,62 @@ public class ParallelDownloader: NSObject {
     /// Throws a StateError if any information is missing, which should lead
     /// to a failure of the [ParallelDownloadTask]
     func createChunks(task: Task, contentLength: Int64) -> [Chunk] {
-        let numChunks = task.urls!.count * task.chunks!
+        let requestedChunks = (task.urls?.count ?? 0) * (task.chunks ?? 0)
+        if requestedChunks <= 0 {
+            os_log("Invalid chunk count %d - cannot chunk download", log: log, type: .info, requestedChunks)
+            return []
+        }
         if contentLength <= 0 {
             os_log("Server does not provide content length - cannot chunk download", log: log, type: .info)
             return []
         }
         parallelDownloadContentLength = contentLength
-        let chunkSize = (contentLength / Int64(numChunks)) + 1
+        let actualChunks = min(Int64(requestedChunks), contentLength)
+        let baseSize = contentLength / actualChunks
+        let remainder = contentLength % actualChunks
+        var offset: Int64 = 0
         var chunksList: [Chunk] = []
-        for i in 0..<numChunks {
+        for i in 0..<Int(actualChunks) {
+            let size = baseSize + (Int64(i) < remainder ? 1 : 0)
+            let from = offset
+            let to = offset + size - 1
+            offset += size
             chunksList.append(Chunk(
                 parentTask: task,
                 url: task.urls![i % task.urls!.count],
                 filename: "\(Int.random(in: 1..<1 << 32))",
-                fromByte: Int64(i) * chunkSize,
-                toByte: min(Int64(i) * chunkSize + chunkSize - 1, contentLength - 1)))
+                fromByte: from,
+                toByte: to))
         }
         return chunksList
     }
     
-    /// Enqueues all chunk tasks and returns true if successful
-    ///
-    /// Enqueue request is posted to Dart side
-    func enqueueChunkTasks() -> Bool {
-        let jsonEncoder = JSONEncoder()
+    /// Enqueues all chunk tasks natively through TaskCoordinator
+    func enqueueChunkTasks() async -> Bool {
+        var enqueuedIds = [String]()
         for chunk in chunks {
-            guard let taskAsJsonData = try? jsonEncoder.encode(chunk.task)
-            else {
+            guard let taskJson = jsonStringFor(task: chunk.task) else {
+                if !enqueuedIds.isEmpty {
+                    _ = await TaskCoordinator.shared.cancel(taskIds: enqueuedIds)
+                }
                 return false
             }
-            if !postOnBackgroundChannel(method: "enqueueChild", task: parentTask, arg: String(data: taskAsJsonData, encoding: .utf8) as Any) {
-                os_log("Could not enqueue child task for chunk", log: log, type: .info)
+            let ok = await TaskCoordinator.shared.enqueue(
+                taskJsonString: taskJson,
+                decodedTask: chunk.task,
+                notificationConfigJsonString: nil,
+                resumeDataAsBase64String: "",
+                isResume: false,
+                bypassHoldingQueue: true,
+                skipEnqueuedStatusUpdate: true
+            )
+            if ok {
+                enqueuedIds.append(chunk.task.taskId)
+            } else {
+                os_log("Could not enqueue child task for chunk %@", log: log, type: .info, chunk.task.taskId)
+                if !enqueuedIds.isEmpty {
+                    _ = await TaskCoordinator.shared.cancel(taskIds: enqueuedIds)
+                }
                 return false
             }
         }
@@ -193,49 +335,42 @@ public class ParallelDownloader: NSObject {
     
     /// Process incoming [status] update for a chunk with [chunkTaskId]
     ///
-    /// If status is failure, may include [taskException] and [responseBody]
+    /// [TaskCoordinator] handles chunk retries natively before delivering terminal failures here.
     func chunkStatusUpdate(chunkTaskId: String, status: TaskStatus, taskException: TaskException?, responseBody: String?) {
-        // Confirm chunk is part of this parent task
-        guard let chunk = chunks.first(where: { $0.task.taskId == chunkTaskId }) else { return }
-        // first check for fail -> retry
-        if status == .failed && chunk.task.retriesRemaining > 0 {
-            chunk.task.retriesRemaining -= 1
-            let waitTimeSeconds = 2 << min(chunk.task.retries - chunk.task.retriesRemaining - 1, 8)
-            os_log("Chunk with taskId %@ failed, waiting %d seconds to retry; %d retries remaining", log: log, type: .info, chunk.task.taskId, waitTimeSeconds, chunk.task.retriesRemaining)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(waitTimeSeconds)) {
-                if !postOnBackgroundChannel(
-                    method: "enqueueChild",
-                    task: self.parentTask,
-                    arg: jsonStringFor(task: chunk.task)!
-                ) {
-                    self.chunkStatusUpdate(chunkTaskId: chunkTaskId, status: .failed, taskException: taskException, responseBody: responseBody)
-                }
+        let newStatusUpdate: TaskStatus? = stateLock.withLock {
+            guard !isFinished, let chunk = chunks.first(where: { $0.task.taskId == chunkTaskId }) else {
+                return nil
             }
-        } else {
-            // no retry
-            let newStatusUpdate = updateChunkStatus(chunk: chunk, status: status)
-            if let newStatusUpdate = newStatusUpdate {
-                switch newStatusUpdate {
-                    case .running:
-                        processStatusUpdate(task: parentTask, status: .running)
-                    case .complete:
-                        let stitchResult = stitchChunks()
+            return updateChunkStatus(chunk: chunk, status: status)
+        }
+        if let newStatusUpdate = newStatusUpdate {
+            switch newStatusUpdate {
+                case .running:
+                    processStatusUpdate(task: parentTask, status: .running)
+                case .complete:
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        guard let self = self else { return }
+                        let stitchResult = self.stitchChunks()
                         if stitchResult == TaskStatus.complete {
-                            os_log("Finished task with id %@", log: log, type: .info, parentTask.taskId)
+                            os_log("Finished task with id %@", log: log, type: .info, self.parentTask.taskId)
                         }
-                        finishTask(status: stitchResult)
-                    case .failed:
+                        self.finishTask(status: stitchResult)
+                    }
+                case .failed:
+                    stateLock.withLock {
                         self.taskException = taskException
-                        cancelAllChunkTasks()
-                        finishTask(status: .failed)
-                    case .notFound:
+                    }
+                    cancelAllChunkTasks()
+                    finishTask(status: .failed)
+                case .notFound:
+                    stateLock.withLock {
                         self.responseBody = responseBody
-                        cancelAllChunkTasks()
-                        finishTask(status: .notFound)
-                    default:
-                        // ignore all other status updates
-                        break
-                }
+                    }
+                    cancelAllChunkTasks()
+                    finishTask(status: .notFound)
+                default:
+                    // ignore all other status updates
+                    break
             }
         }
     }
@@ -246,13 +381,18 @@ public class ParallelDownloader: NSObject {
     /// task progress) and sends an updatre to the Dart isde and updates the
     /// notification at the appropriate interval
     func chunkProgressUpdate(chunkTaskId: String, progress: Double) {
-        guard let chunk = chunks.first(where: { $0.task.taskId == chunkTaskId }) else {
-            return  // chunk is not part of this parent task
+        let update: (parentProgress: Double, contentLength: Int64)? = stateLock.withLock {
+            guard !isFinished, let chunk = chunks.first(where: { $0.task.taskId == chunkTaskId }) else {
+                return nil // chunk is not part of this parent task
+            }
+            guard progress > 0 && progress < 1 else {
+                return nil
+            }
+            return (updateChunkProgress(chunk: chunk, progress: progress), parallelDownloadContentLength)
         }
-        if progress > 0 && progress < 1 {
-            let parentProgress = updateChunkProgress(chunk: chunk, progress: progress)
-            let totalBytesDone = Int64(parentProgress * Double(parallelDownloadContentLength))
-            updateProgress(task: parentTask, totalBytesExpected: parallelDownloadContentLength, totalBytesDone: totalBytesDone)
+        if let update = update {
+            let totalBytesDone = Int64(update.parentProgress * Double(update.contentLength))
+            updateProgress(task: parentTask, totalBytesExpected: update.contentLength, totalBytesDone: totalBytesDone)
         }
     }
     
@@ -283,12 +423,8 @@ public class ParallelDownloader: NSObject {
         if chunks.first(where: { $0.status == .notFound }) != nil {
             return .notFound
         }
-        if (chunks.reduce(into: 0) { previousValue, chunk in
-            if chunk.status == .running {
-                previousValue += 1
-            }
-        }) == 1 {
-            return .running // if exactly one chunk task is running
+        if chunks.contains(where: { $0.status == .running }) {
+            return .running // at least one chunk task is running
         }
         if chunks.allSatisfy({ $0.status == .complete }) {
             return .complete
@@ -302,54 +438,114 @@ public class ParallelDownloader: NSObject {
     /// its children by averaging
     private func updateChunkProgress(chunk: Chunk, progress: Double) -> Double {
         chunk.progress = progress
+        guard !chunks.isEmpty else { return 0.0 }
         return chunks.reduce(into: 0.0) { previousValue, chunk in
             previousValue += chunk.progress
         } / Double(chunks.count)
     }
+
+    private func removeChunkFiles() {
+        let chunksSnapshot = stateLock.withLock { chunks }
+        let fileManager = FileManager.default
+        for chunk in chunksSnapshot {
+            if let chunkPath = getFilePath(for: chunk.task), fileManager.fileExists(atPath: chunkPath) {
+                try? fileManager.removeItem(atPath: chunkPath)
+            }
+        }
+    }
     
     /// Stitch all chunks together into one file, per the [parentTask]
     private func stitchChunks() -> TaskStatus {
-        do {
-            let fileManager = FileManager.default
-            let outputFilePath = getFilePath(for: parentTask)!
-            let outputFile = URL(fileURLWithPath: outputFilePath)
-            if fileManager.fileExists(atPath: outputFilePath) {
+        guard let outputFilePath = getFilePath(for: parentTask) else {
+            os_log("Invalid destination path for parallel download taskId %@", log: log, type: .error, parentTask.taskId)
+            removeChunkFiles()
+            return TaskStatus.failed
+        }
+        let fileManager = FileManager.default
+        let outputFile = URL(fileURLWithPath: outputFilePath)
+        if parentTask.baseDirectory != BaseDirectory.root.rawValue,
+           let targetDir = try? directoryForTask(task: parentTask),
+           !isFileURL(outputFile, within: targetDir) {
+            os_log("Parallel download destination escapes target directory: %@", log: log, type: .error, outputFilePath)
+            removeChunkFiles()
+            return TaskStatus.failed
+        }
+        let sortedChunks = stateLock.withLock { chunks.sorted(by: { $0.fromByte < $1.fromByte }) }
+        var stitchSucceeded = false
+        defer {
+            if !stitchSucceeded {
                 try? fileManager.removeItem(at: outputFile)
             }
-            fileManager.createFile(atPath: outputFilePath, contents: nil)
+            removeChunkFiles()
+        }
+        do {
+            let parentDir = outputFile.deletingLastPathComponent()
+            if !fileManager.fileExists(atPath: parentDir.path) {
+                try fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            }
+            if fileManager.fileExists(atPath: outputFilePath) {
+                try fileManager.removeItem(at: outputFile)
+            }
+            guard fileManager.createFile(atPath: outputFilePath, contents: nil) else {
+                throw NSError(domain: "ParallelDownloader", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create destination file"])
+            }
             let outputFileHandle = try FileHandle(forWritingTo: outputFile)
             defer {
-                outputFileHandle.closeFile()
-                for chunk in chunks {
-                    let inputFilePath = getFilePath(for: chunk.task)!
-                    let inputFileURL = URL(fileURLWithPath: inputFilePath)
-                    if fileManager.fileExists(atPath: inputFilePath) {
-                        try? FileManager.default.removeItem(at: inputFileURL)
-                    }
-                }
+                try? outputFileHandle.close()
             }
-            for chunk in chunks.sorted(by: { $0.fromByte < $1.fromByte }) {
-                let filePath = getFilePath(for: chunk.task)!
+            for chunk in sortedChunks {
+                guard let filePath = getFilePath(for: chunk.task) else {
+                    throw NSError(domain: "ParallelDownloader", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid chunk file path"])
+                }
                 let fileHandle = try FileHandle(forReadingFrom: URL(fileURLWithPath: filePath))
                 defer {
-                    fileHandle.closeFile()
+                    try? fileHandle.close()
                 }
                 while true {
-                    let data = fileHandle.readData(ofLength: 2 << 13)
-                    if data.isEmpty {
+                    let shouldContinue = try autoreleasepool { () -> Bool in
+                        guard let data = try fileHandle.read(upToCount: 65536), !data.isEmpty else {
+                            return false
+                        }
+                        try outputFileHandle.write(contentsOf: data)
+                        return true
+                    }
+                    if !shouldContinue {
                         break
                     }
-                    outputFileHandle.write(data)
                 }
             }
+            if UserDefaults.standard.bool(forKey: BDPlugin.keyConfigExcludeFromCloudBackup) {
+                var mutableOutputFile = outputFile
+                try mutableOutputFile.setCloudBackup(exclude: true)
+            }
+            stitchSucceeded = true
         } catch {
             os_log("Error stitching chunks: %@", log: log, type: .info, error.localizedDescription)
-            taskException = TaskException(type: .fileSystem, description: "Error stitching chunks: \(error.localizedDescription)")
+            stateLock.withLock {
+                taskException = TaskException(type: .fileSystem, description: "Error stitching chunks: \(error.localizedDescription)")
+            }
             return .failed
         }
         return .complete
     }
     
+    /// Cancel only chunk tasks and local state without emitting a duplicate parent `.canceled` update
+    func cancelChunksOnly() {
+        let shouldCancel = stateLock.withLock { () -> Bool in
+            guard !isFinished else { return false }
+            isFinished = true
+            return true
+        }
+        guard shouldCancel else { return }
+        cancelAllChunkTasks()
+        removeChunkFiles()
+        let taskId = parentTask.taskId
+        let gen = TaskStore.shared.getTask(taskId: taskId)?.generation
+        ActiveTransferRegistry.shared.removeState(taskId: taskId, expectedGeneration: gen)
+        ParallelDownloader.removeDownload(for: taskId)
+        TaskCoordinator.shared.onParallelTaskFinished()
+    }
+
     /// Cancel this task
     ///
     /// Cancels all chunk tasks and completes the task with [TaskStatus.canceled]
@@ -360,52 +556,74 @@ public class ParallelDownloader: NSObject {
     
     /// Pause this task
     ///
-    /// Pauses all chunk tasks
+    /// Pauses all non-complete chunk tasks natively
     func pauseTask() async -> Bool {
-        let encoder = JSONEncoder()
+        let chunksToPause: [Chunk]? = stateLock.withLock {
+            guard !isFinished && !isPausedOrFinishing else {
+                return nil
+            }
+            isPausedOrFinishing = true
+            return chunks.filter { $0.status != .complete }
+        }
+        guard let chunksToPause else {
+            return false
+        }
+        for chunk in chunksToPause {
+            _ = await BDPlugin.instance.pauseSingleTask(taskId: chunk.task.taskId)
+        }
+        let chunksData: Data? = stateLock.withLock {
+            guard !isFinished else { return nil }
+            return try? JSONEncoder().encode(chunks)
+        }
         guard
-            let chunkTasksData = try? encoder.encode(chunks.map({ chunk in
-                chunk.task })),
-            let chunksData = try? encoder.encode(chunks)
+            let chunksData = chunksData,
+            let chunksJsonString = String(data: chunksData, encoding: .utf8)
         else {
+            stateLock.withLock {
+                isPausedOrFinishing = false
+            }
             return false
         }
-        if !postOnBackgroundChannel(method: "pauseTasks", task: parentTask, arg: String(data: chunkTasksData, encoding: .utf8)!)
-        {
-            os_log("Could not pause chunk tasks for taskId %@", log: log, type: .info, parentTask.taskId)
+        TaskCoordinator.shared.saveResumeDataSync(task: parentTask, base64: chunksJsonString)
+        if !finishTask(status: .paused) {
+            TaskCoordinator.shared.deleteResumeDataSync(taskId: parentTask.taskId)
             return false
         }
-        if !postOnBackgroundChannel(method: "resumeData", task: parentTask, arg: String(data: chunksData, encoding: .utf8)!) {
-            os_log("Could not post resume data for taskId %@", log: log, type: .info, parentTask.taskId)
-            // because we already paused the 
-            cancelAllChunkTasks()
-            processStatusUpdate(task: parentTask, status: .failed)
-            return false
-        }
-        processStatusUpdate(task: parentTask, status: .paused)
         return true
     }
     
-    /// Cancel the tasks associated with each chunk
-    ///
-    /// Accomplished by sending list of taskIds to cancel to the NativeDownloader
+    /// Cancel the tasks associated with each chunk natively
     private func cancelAllChunkTasks() {
-        let encoder = JSONEncoder()
-        guard let data = try? encoder.encode(chunks.map({ $0.task.taskId })) else {
-            os_log("Could not encode chunk ids", log: log, type: .error)
-            return
-        }
-        if !postOnBackgroundChannel(method: "cancelTasksWithId", task: parentTask, arg: String(data: data, encoding: .utf8)!) {
-            os_log("Could not cancel chunk tasks related to taskId %@", log: log, type: .info, parentTask.taskId)
+        let chunkTasks = stateLock.withLock { chunks.map { $0.task } }
+        let chunkIds = chunkTasks.map { $0.taskId }
+        _Concurrency.Task {
+            _ = await BDPlugin.instance.cancelTasksNatively(taskIds: chunkIds)
+            for chunkTask in chunkTasks {
+                TaskCoordinator.shared.deleteResumeDataSync(taskId: chunkTask.taskId)
+                if let chunkPath = getFilePath(for: chunkTask) {
+                    try? FileManager.default.removeItem(atPath: chunkPath)
+                }
+            }
         }
     }
     
     /// Finish the [ParallelDownloadTask] by posting a statusUpdate and clearning up
-    private func finishTask(status: TaskStatus) {
+    @discardableResult
+    private func finishTask(status: TaskStatus) -> Bool {
+        let (shouldFinish, capturedException, capturedBody, capturedHeaders) = stateLock.withLock { () -> (Bool, TaskException?, String?, [AnyHashable: Any]?) in
+            guard !isFinished else {
+                return (false, nil, nil, nil)
+            }
+            isFinished = true
+            return (true, taskException, responseBody, responseHeaders)
+        }
+        guard shouldFinish else { return false }
+        if status != .complete && status != .paused {
+            removeChunkFiles()
+        }
         let taskId = parentTask.taskId
-        let (mimeType, charSet) = BDPlugin.propertyLock.withLock({
-            (BDPlugin.mimeTypes[taskId], BDPlugin.charSets[taskId])
-        })
+        let gen = TaskStore.shared.getTask(taskId: taskId)?.generation
+        let (mimeType, charSet) = ActiveTransferRegistry.shared.mimeAndCharSet(taskId: taskId, generation: gen)
         var responseStatusCode: Int? = nil
         switch status {
             case .complete:
@@ -417,13 +635,13 @@ public class ParallelDownloader: NSObject {
             default:
                 responseStatusCode = nil
         }
-        processStatusUpdate(task: parentTask, status: status, taskException: taskException, responseBody: responseBody, responseHeaders: responseHeaders, responseStatusCode: responseStatusCode, mimeType: mimeType, charSet: charSet)
-        BDPlugin.propertyLock.withLock({
-            BDPlugin.mimeTypes.removeValue(forKey: taskId)
-            BDPlugin.charSets.removeValue(forKey: taskId)
-            BDPlugin.tasksWithModifications.removeValue(forKey: taskId)
-            ParallelDownloader.downloads.removeValue(forKey: taskId)
-        })
+        processStatusUpdate(task: parentTask, status: status, taskException: capturedException, responseBody: capturedBody, responseHeaders: capturedHeaders, responseStatusCode: responseStatusCode, mimeType: mimeType, charSet: charSet)
+        if status != .paused {
+            ActiveTransferRegistry.shared.removeState(taskId: taskId, expectedGeneration: gen)
+        }
+        ParallelDownloader.removeDownload(for: taskId)
+        TaskCoordinator.shared.onParallelTaskFinished()
+        return true
     }
 }
 

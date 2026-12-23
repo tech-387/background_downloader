@@ -86,7 +86,7 @@ Some servers offer higher speeds when downloading chunks of a large file in para
 
 ```dart
 final task = ParallelDownloadTask(
-  urls: [
+  url: [
     'https://example.com/large_file.zip',
     'https://mirror.com/large_file.zip',
   ],
@@ -100,7 +100,7 @@ final file = await transfer.file;
 
 * Parallel downloads create internal chunk tasks in a reserved group named `'chunk'`.
 * Status and progress updates are aggregated seamlessly onto the parent `ParallelDownloadTask`.
-* Parallel downloads do not support URIs or Android UIDT.
+* Parallel downloads do not support URIs.
 
 ---
 
@@ -127,3 +127,11 @@ Alternatively, resolve the suggested filename before starting:
 final task = await DownloadTask(url: 'https://example.com/download')
     .withSuggestedFilename(unique: true); // triggers a HEAD call
 ```
+
+---
+
+## 6. Multi-Step, HLS & DASH Downloads (`LogicalTask`)
+
+For multi-step download protocols that discover or transform sub-tasks at runtime—such as downloading an HLS (`.m3u8`) or MPEG-DASH (`.mpd`) manifest and its segments—use [`LogicalTask`](logical_tasks.md), or the built-in opt-in [`HlsDownloadTask`](logical_tasks.md#31-hls-m3u8-streams) (`package:background_downloader/hls.dart`) and [`DashDownloadTask`](logical_tasks.md#32-mpeg-dash-mpd-streams) (`package:background_downloader/dash.dart`).
+
+See the **[Logical Tasks (HLS & DASH) Guide](logical_tasks.md)** for full details and examples.

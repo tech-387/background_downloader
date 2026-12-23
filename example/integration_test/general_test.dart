@@ -3,7 +3,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:background_downloader/src/utils.dart';
@@ -616,6 +615,14 @@ void main() {
       timeout: const Timeout(Duration(minutes: 2)),
       (widgetTester) async {
         var task = DownloadTask(url: 'invalid%url.com', filename: 'test.html');
+        expect(await FileDownloader().enqueue(task), isFalse);
+        // non-HTTP(S) schemes must be rejected at enqueue time across all platforms
+        task = DownloadTask(url: 'file://doesNotExist', filename: 'test.html');
+        expect(await FileDownloader().enqueue(task), isFalse);
+        task = DownloadTask(
+          url: 'ftp://example.com/file.html',
+          filename: 'test.html',
+        );
         expect(await FileDownloader().enqueue(task), isFalse);
         task = DownloadTask(
           url: 'http://google.com?query=5&some%other=true',
@@ -1451,7 +1458,10 @@ void main() {
           equals(TaskStatus.complete),
         ); // should download again
         expect(result.responseStatusCode, equals(200));
-        expect(File(path).readAsStringSync(), isNot(equals(dummyContent)));
+        expect(
+          File(path).readAsBytesSync(),
+          isNot(equals(dummyContent.codeUnits)),
+        );
 
         await File(path).writeAsString(dummyContent);
         await FileDownloader().configure(
@@ -1463,7 +1473,10 @@ void main() {
           equals(TaskStatus.complete),
         ); // should download again
         expect(result.responseStatusCode, equals(200));
-        expect(File(path).readAsStringSync(), isNot(equals(dummyContent)));
+        expect(
+          File(path).readAsBytesSync(),
+          isNot(equals(dummyContent.codeUnits)),
+        );
 
         await File(path).delete();
       },
@@ -1531,257 +1544,6 @@ void main() {
         }
       },
       skip: Platform.isWindows, // '?' is not a valid filename on Windows
-    );
-  });
-
-  group('Retries', () {
-    testWidgets(
-      'basic retry logic',
-      timeout: const Timeout(Duration(minutes: 2)),
-      (widgetTester) async {
-        FileDownloader().registerCallbacks(taskStatusCallback: statusCallback);
-        expect(retryTask.retriesRemaining, equals(retryTask.retries));
-        expect(await FileDownloader().enqueue(retryTask), isTrue);
-        Task? retriedTask;
-        var attempts = 0;
-        while (attempts < 40) {
-          await Future.delayed(const Duration(milliseconds: 200));
-          retriedTask = await FileDownloader().taskForId(retryTask.taskId);
-          if (retriedTask != null &&
-              retriedTask.retriesRemaining < retryTask.retries) {
-            break;
-          }
-          attempts++;
-        }
-        expect(retriedTask, equals(retryTask));
-        if (retriedTask != null) {
-          expect(retriedTask.retriesRemaining, lessThan(retryTask.retries));
-        }
-        await statusCallbackCompleter.future;
-        expect(lastStatus, equals(TaskStatus.failed));
-        // enqueued, running, waitingToRetry/failed for each try
-        expect(statusCallbackCounter, equals((retryTask.retries + 1) * 3));
-      },
-    );
-
-    testWidgets(
-      'basic with progress updates',
-      timeout: const Timeout(Duration(minutes: 2)),
-      (widgetTester) async {
-        FileDownloader().registerCallbacks(
-          taskStatusCallback: statusCallback,
-          taskProgressCallback: progressCallback,
-        );
-        final retryTaskWithProgress = retryTask.copyWith(
-          updates: Updates.statusAndProgress,
-        );
-        expect(await FileDownloader().enqueue(retryTaskWithProgress), isTrue);
-        await Future.delayed(const Duration(seconds: 6));
-        expect(lastProgress, equals(progressWaitingToRetry));
-        // iOS emits 0.0 & 0.999 progress updates for a 403 response with the
-        // text of the response, before sharing the response code, triggering
-        // the -4.0 progress response.
-        // On other platforms, only 0.0 & -4.0 is emitted
-        expect(progressCallbackCounter, equals(Platform.isIOS ? 6 : 4));
-        await statusCallbackCompleter.future;
-        expect(lastStatus, equals(TaskStatus.failed));
-        // wait a sec for the last progress update
-        await Future.delayed(const Duration(seconds: 1));
-        expect(lastProgress, equals(progressFailed));
-      },
-    );
-
-    testWidgets(
-      'retry with cancellation',
-      timeout: const Timeout(Duration(minutes: 2)),
-      (widgetTester) async {
-        FileDownloader().registerCallbacks(taskStatusCallback: statusCallback);
-        expect(await FileDownloader().enqueue(retryTask), isTrue);
-        await Future.delayed(const Duration(seconds: 6));
-        final retriedTask = await FileDownloader().taskForId(retryTask.taskId);
-        expect(retriedTask, equals(retryTask));
-        if (retriedTask != null) {
-          expect(retriedTask.retriesRemaining, lessThan(retriedTask.retries));
-          expect(
-            await FileDownloader().cancelTasksWithIds([retriedTask.taskId]),
-            isTrue,
-          );
-          await statusCallbackCompleter.future;
-          expect(lastStatus, equals(TaskStatus.canceled));
-          // 3 callbacks for each try, plus one for cancel
-          expect(
-            statusCallbackCounter,
-            equals(
-              (retriedTask.retries - retriedTask.retriesRemaining) * 3 + 1,
-            ),
-          );
-        }
-        expect(await FileDownloader().taskForId(retryTask.taskId), isNull);
-      },
-    );
-
-    testWidgets(
-      'retry progress updates with cancellation',
-      timeout: const Timeout(Duration(minutes: 2)),
-      (widgetTester) async {
-        FileDownloader().registerCallbacks(
-          taskStatusCallback: statusCallback,
-          taskProgressCallback: progressCallback,
-        );
-        final retryTaskWithProgress = retryTask.copyWith(
-          updates: Updates.statusAndProgress,
-        );
-        expect(await FileDownloader().enqueue(retryTaskWithProgress), isTrue);
-        expect(progressCallbackCounter, equals(0));
-        await Future.delayed(const Duration(seconds: 6));
-        expect(lastProgress, equals(progressWaitingToRetry));
-        // iOS emits 0.0 & 0.999 progress updates for a 403 response with the
-        // text of the response, before sharing the response code, triggering
-        // the -4.0 progress response.
-        // On other platforms, only 0.0 & -4.0 is emitted
-        expect(progressCallbackCounter, equals(Platform.isIOS ? 6 : 4));
-        final retriedTask = await FileDownloader().taskForId(retryTask.taskId);
-        expect(retriedTask, equals(retryTask));
-        if (retriedTask != null) {
-          expect(retriedTask.retriesRemaining, lessThan(retriedTask.retries));
-          expect(
-            await FileDownloader().cancelTasksWithIds([retriedTask.taskId]),
-            isTrue,
-          );
-          await statusCallbackCompleter.future;
-          expect(lastStatus, equals(TaskStatus.canceled));
-          await Future.delayed(const Duration(milliseconds: 500));
-          expect(lastProgress, equals(progressCanceled));
-          expect(await FileDownloader().taskForId(retryTask.taskId), isNull);
-        }
-      },
-    );
-
-    testWidgets(
-      'queue management allTasks with retries',
-      timeout: const Timeout(Duration(minutes: 2)),
-      (widgetTester) async {
-        FileDownloader().registerCallbacks(taskStatusCallback: statusCallback);
-        expect(await FileDownloader().enqueue(retryTask), isTrue);
-        expect(await FileDownloader().enqueue(task), isTrue);
-        final allTasks = await FileDownloader().allTasks();
-        expect(allTasks.length, equals(2));
-        expect(allTasks.contains(retryTask), isTrue);
-        expect(allTasks.contains(task), isTrue);
-        final nonRetryTasksBeforeWait = await FileDownloader().allTasks(
-          includeTasksWaitingToRetry: false,
-        );
-        expect(nonRetryTasksBeforeWait.length, equals(2));
-        expect(nonRetryTasksBeforeWait.contains(retryTask), isTrue);
-        expect(nonRetryTasksBeforeWait.contains(task), isTrue);
-        await Future.delayed(const Duration(seconds: 4));
-        // after wait the regular task has disappeared
-        final nonRetryTasksAfterWait = await FileDownloader().allTasks(
-          includeTasksWaitingToRetry: false,
-        );
-        expect(nonRetryTasksAfterWait.length, equals(0));
-        final allTasksAfterWait = await FileDownloader().allTasks();
-        expect(allTasksAfterWait.length, equals(1));
-        expect(allTasksAfterWait.contains(retryTask), isTrue);
-        await FileDownloader().cancelTasksWithIds([retryTask.taskId]);
-      },
-      skip: true,
-    );
-
-    testWidgets(
-      'queue management: taskForId with retries',
-      timeout: const Timeout(Duration(minutes: 2)),
-      (widgetTester) async {
-        FileDownloader().registerCallbacks(taskStatusCallback: statusCallback);
-        expect(await FileDownloader().enqueue(retryTask), isTrue);
-        expect(await FileDownloader().enqueue(task), isTrue); // regular task
-        expect(
-          await FileDownloader().taskForId(retryTask.taskId),
-          equals(retryTask),
-        );
-        expect(await FileDownloader().taskForId(task.taskId), equals(task));
-        await Future.delayed(const Duration(seconds: 4));
-        // after wait the regular task has disappeared
-        expect(
-          await FileDownloader().taskForId(retryTask.taskId),
-          equals(retryTask),
-        );
-        expect(await FileDownloader().taskForId(task.taskId), isNull);
-        await FileDownloader().cancelTasksWithIds([retryTask.taskId]);
-      },
-    );
-
-    testWidgets(
-      '[*] resume on failure',
-      timeout: const Timeout(Duration(minutes: 2)),
-      (widgetTester) async {
-        // this test requires manual failure while the task is downloading
-        // and therefore does NOT fail if the task completes normally
-        //print(await FileDownloader().configure(iOSConfig: ('resourceTimeout', const Duration(seconds: 15))));
-        FileDownloader().registerCallbacks(
-          taskStatusCallback: statusCallback,
-          taskProgressCallback: progressCallback,
-        );
-        task = DownloadTask(
-          url: urlWithLongContentLength,
-          updates: Updates.statusAndProgress,
-        );
-        expect(await FileDownloader().enqueue(task), isTrue);
-        await someProgressCompleter.future;
-        expect(
-          await FileDownloader().taskCanResume(task),
-          isFalse,
-        ); // allowPause not set
-        print('FAIL TASK NOW!');
-        await statusCallbackCompleter.future;
-        if (lastStatus == TaskStatus.failed) {
-          // manual fail succeeded, we should have resume data
-          expect(
-            await FileDownloader().downloaderForTesting.getResumeData(
-              task.taskId,
-            ),
-            isNotNull,
-          );
-          expect(await FileDownloader().taskCanResume(task), isTrue);
-          // reset and resume the task
-          statusCallbackCompleter = Completer();
-          someProgressCompleter = Completer();
-          expect(await FileDownloader().resume(task), isTrue);
-          await statusCallbackCompleter.future;
-          expect(lastStatus, equals(TaskStatus.complete));
-        } else {
-          print(
-            'Test skipped because task was not failed manually. Task status = $lastStatus',
-          );
-        }
-      },
-    );
-
-    testWidgets(
-      '[*] resume on retry',
-      timeout: const Timeout(Duration(minutes: 2)),
-      (widgetTester) async {
-        // this test requires manual failure while the task is downloading
-        // and therefore does NOT fail if the task completes normally
-        FileDownloader().registerCallbacks(
-          taskStatusCallback: statusCallback,
-          taskProgressCallback: progressCallback,
-        );
-        task = DownloadTask(
-          url: urlWithLongContentLength,
-          updates: Updates.statusAndProgress,
-          retries: 2,
-        );
-        expect(await FileDownloader().enqueue(task), isTrue);
-        await someProgressCompleter.future;
-        expect(
-          await FileDownloader().taskCanResume(task),
-          isFalse,
-        ); // allowPause not set
-        print('FAIL TASK NOW!');
-        await statusCallbackCompleter.future;
-        expect(lastStatus, equals(TaskStatus.complete));
-      },
     );
   });
 
@@ -2233,7 +1995,7 @@ void main() {
         expect(
           response.reasonPhrase,
           equals(
-            'Invalid argument(s): No host specified in URI somethingRandom',
+            'ClientException: Invalid or unsupported URL scheme: , uri=somethingRandom',
           ),
         );
       },
@@ -2821,7 +2583,7 @@ void main() {
       },
     );
 
-    /// If a task fails immediately, eg due to a malformed url, it
+    /// If a task fails immediately, eg due to an immediate server error, it
     /// must still be cancellable. This test cancels a failing task
     /// immediately after enqueueing it, and should succeed in doing so
     testWidgets(
@@ -2829,18 +2591,15 @@ void main() {
       timeout: const Timeout(Duration(minutes: 2)),
       (widgetTester) async {
         FileDownloader().registerCallbacks(taskStatusCallback: statusCallback);
-        final task = DownloadTask(url: 'file://doesNotExist', filename: 'test');
+        final task = DownloadTask(url: urlWithFailure, filename: 'test');
         expect(await FileDownloader().enqueue(task), equals(true));
         expect(
           await FileDownloader().cancelTaskWithId(task.taskId),
           equals(true),
         );
         await statusCallbackCompleter.future;
-        if (Platform.isIOS) {
-          // cannot avoid fail on iOS
-          expect(lastStatus, equals(TaskStatus.failed));
-        } else if (Platform.isAndroid) {
-          // on Android, may fail before cancel arrives depending on thread timing
+        if (Platform.isIOS || Platform.isAndroid) {
+          // on iOS and Android, may fail before cancel arrives depending on thread/IPC timing
           expect(lastStatus, anyOf(TaskStatus.canceled, TaskStatus.failed));
         } else {
           expect(lastStatus, equals(TaskStatus.canceled));
@@ -3265,17 +3024,15 @@ void main() {
           await Future.delayed(const Duration(milliseconds: 500));
           expect(lastStatus, equals(TaskStatus.paused));
           // mess with the ResumeData
-          final resumeData = await FileDownloader().database.storage
-              .retrieveResumeData(task.taskId);
+          final downloader = FileDownloader().downloaderForTesting;
+          final resumeData = await downloader.getResumeData(task.taskId);
           final newResumeData = ResumeData(
             task,
             resumeData!.data,
             resumeData.requiredStartByte,
             'differentTag',
           );
-          await FileDownloader().database.storage.storeResumeData(
-            newResumeData,
-          );
+          await downloader.setResumeData(newResumeData);
           // resume
           expect(await FileDownloader().resume(task), isTrue);
           await statusCallbackCompleter.future;
@@ -3319,9 +3076,9 @@ void main() {
           expect(await FileDownloader().pause(task), isTrue);
           await Future.delayed(const Duration(milliseconds: 500));
           expect(lastStatus, equals(TaskStatus.paused));
-          final resumeData = await FileDownloader().database.storage
-              .retrieveResumeData(task.taskId);
-          await FileDownloader().database.storage.storeResumeData(
+          final downloader = FileDownloader().downloaderForTesting;
+          final resumeData = await downloader.getResumeData(task.taskId);
+          await downloader.setResumeData(
             ResumeData(
               task,
               resumeData!.data,
@@ -3335,8 +3092,7 @@ void main() {
           await Future.delayed(const Duration(milliseconds: 500));
           // apart from the stale resume data stored above, no resume data may
           // be posted after the failure that refers to the deleted temp file
-          final newResumeData = await FileDownloader().database.storage
-              .retrieveResumeData(task.taskId);
+          final newResumeData = await downloader.getResumeData(task.taskId);
           if (newResumeData != null && newResumeData.eTag != 'differentTag') {
             expect(File(newResumeData.data).existsSync(), isTrue);
           }
@@ -3557,11 +3313,55 @@ void main() {
         await file.delete();
       },
     );
+
+    testWidgets(
+      'pause, destroy and re-init, taskCanResume and resume',
+      timeout: const Timeout(Duration(minutes: 2)),
+      (widgetTester) async {
+        if (Platform.isAndroid || Platform.isIOS) {
+          FileDownloader().registerCallbacks(
+            taskStatusCallback: statusCallback,
+            taskProgressCallback: progressCallback,
+          );
+          task = DownloadTask(
+            url: urlWithContentLength,
+            filename: defaultFilename,
+            updates: Updates.statusAndProgress,
+            allowPause: true,
+          );
+          expect(await FileDownloader().enqueue(task), isTrue);
+          await someProgressCompleter.future;
+          expect(await FileDownloader().pause(task), isTrue);
+          await Future.delayed(const Duration(milliseconds: 500));
+          expect(lastStatus, equals(TaskStatus.paused));
+          // Destroy Dart state to simulate losing in-memory state, then re-initialize
+          FileDownloader().destroy();
+          FileDownloader();
+          await FileDownloader().ready;
+          statusCallbackCompleter = Completer<void>();
+          FileDownloader().registerCallbacks(
+            taskStatusCallback: statusCallback,
+            taskProgressCallback: progressCallback,
+          );
+          expect(await FileDownloader().taskCanResume(task), isTrue);
+          final pausedTasks = await FileDownloader().allTasks();
+          expect(pausedTasks.any((t) => t.taskId == task.taskId), isTrue);
+          expect(await FileDownloader().resume(task), isTrue);
+          await statusCallbackCompleter.future;
+          expect(lastStatus, equals(TaskStatus.complete));
+          expect(await FileDownloader().taskCanResume(task), isFalse);
+          final file = File(await task.filePath());
+          expect(file.existsSync(), isTrue);
+          expect(file.lengthSync(), equals(urlWithContentLengthFileSize));
+          await file.delete();
+        }
+      },
+    );
   });
 
   group('Fail background channel', () {
     testWidgets(
-      'Local storage for resumeData, statusUpdates and progressUpdates',
+      'Local storage for statusUpdates and progressUpdates with native resumeData',
       timeout: const Timeout(Duration(minutes: 2)),
       (widgetTester) async {
         if (Platform.isAndroid || Platform.isIOS) {
@@ -3585,13 +3385,13 @@ void main() {
           expect(canResume, isTrue);
           expect(await FileDownloader().pause(task), isTrue);
           await Future.delayed(const Duration(milliseconds: 500));
-          // clear the stored data
-          await downloader.removeResumeData(task.taskId);
-          await downloader.removePausedTask(task.taskId);
-          await Future.delayed(const Duration(milliseconds: 200));
-          expect((await downloader.getResumeData(task.taskId)), isNull);
-          expect((await downloader.getPausedTask(task.taskId)), isNull);
-          // reset last status and progress, then retrieve 'missing' data
+          // resumeData and paused task remain natively stored even when background channel fails
+          expect(
+            (await downloader.getResumeData(task.taskId))?.taskId,
+            equals(task.taskId),
+          );
+          expect((await downloader.getPausedTask(task.taskId)), equals(task));
+          // reset last status and progress, then retrieve 'missing' status/progress updates
           lastStatus = TaskStatus.enqueued; // must change to paused
           final oldLastProgress = lastProgress;
           lastProgress = -1; // must change to a real value
@@ -3605,7 +3405,7 @@ void main() {
             equals(task.taskId),
           );
           expect((await downloader.getPausedTask(task.taskId)), equals(task));
-          // confirm all popped data is gone
+          // confirm all popped data is gone (popResumeData is a no-op returning {})
           final resumeDataMap = await downloader.popUndeliveredData(
             Undelivered.resumeData,
           );
@@ -3618,7 +3418,9 @@ void main() {
             Undelivered.progressUpdates,
           );
           expect(progressUpdateMap.length, equals(0));
+          await downloader.setForceFailPostOnBackgroundChannel(false);
           expect(await FileDownloader().cancelTaskWithId(task.taskId), isTrue);
+          await Future.delayed(const Duration(milliseconds: 200));
         }
       },
     );
@@ -3655,7 +3457,11 @@ void main() {
           // now get the locally stored taskStatus and check again
           taskStatusUpdate = TaskStatusUpdate(task, TaskStatus.failed); // reset
           FileDownloader().registerCallbacks(
-            taskStatusCallback: (update) => taskStatusUpdate = update,
+            taskStatusCallback: (update) {
+              if (update.task.taskId == task.taskId) {
+                taskStatusUpdate = update;
+              }
+            },
           );
           await Future.delayed(const Duration(milliseconds: 500));
           await downloader
@@ -3702,7 +3508,11 @@ void main() {
             TaskStatus.canceled,
           ); // reset
           FileDownloader().registerCallbacks(
-            taskStatusCallback: (update) => taskStatusUpdate = update,
+            taskStatusCallback: (update) {
+              if (update.task.taskId == task.taskId) {
+                taskStatusUpdate = update;
+              }
+            },
           );
           await Future.delayed(const Duration(milliseconds: 500));
           await downloader
@@ -4521,230 +4331,6 @@ void main() {
     });
   });
 
-  group('HoldingQueue', () {
-    testWidgets(
-      'multiple maxConcurrent combinations',
-      timeout: const Timeout(Duration(minutes: 4)),
-      (widgetTester) async {
-        final start = DateTime.now();
-        var concurrent = 0;
-        var maxActual = 0;
-        var finished = 0;
-
-        // same callback used for group 0 and group 1
-        void callBack(TaskStatusUpdate update) {
-          if (update.status == TaskStatus.running) {
-            concurrent++;
-            print(
-              'Started ${update.task.taskId} in group ${update.task.group}, $concurrent concurrent',
-            );
-            maxActual = max(concurrent, maxActual);
-          }
-          if (update.status == TaskStatus.complete) {
-            concurrent--;
-            finished++;
-            print('Finished ${update.task.taskId}, $concurrent concurrent');
-          }
-        }
-
-        FileDownloader().registerCallbacks(
-          group: 'group 0',
-          taskStatusCallback: callBack,
-        );
-        FileDownloader().registerCallbacks(
-          group: 'group 1',
-          taskStatusCallback: callBack,
-        );
-
-        // test function: enqueues 10 times the same file from the same host, but
-        // with alternating group "group 0" and "group 1", watches the concurrency
-        // count and then waits for all downloads to complete
-        Future<void> runTest() async {
-          for (var n = 0; n < 10; n++) {
-            final downloadTask = DownloadTask(
-              url: urlWithContentLength,
-              group: 'group ${n % 2}',
-              priority: Random().nextInt(9),
-            );
-            print(
-              'Enqueuing ${downloadTask.taskId} with priority ${downloadTask.priority}',
-            );
-            FileDownloader().enqueue(downloadTask);
-          }
-          while (finished < 10) {
-            await Future.delayed(const Duration(milliseconds: 100));
-          }
-          print(
-            'Completed in ${DateTime.now().difference(start)} and maxActual=$maxActual',
-          );
-          finished = 0;
-        }
-
-        // baseline, unrestricted
-        await runTest();
-        expect(maxActual, greaterThan(3));
-        // configure for maxConcurrent
-        maxActual = 0;
-        expect(
-          (await FileDownloader().configure(
-            globalConfig: (Config.holdingQueue, (3, null, null)),
-          )).toString(),
-          equals('[(holdingQueue, )]'),
-        );
-        await runTest();
-        expect(maxActual, lessThan(4));
-        // configure for maxConcurrentByHost
-        maxActual = 0;
-        expect(
-          (await FileDownloader().configure(
-            globalConfig: (Config.holdingQueue, (null, 3, null)),
-          )).toString(),
-          equals('[(holdingQueue, )]'),
-        );
-        await runTest();
-        expect(maxActual, lessThan(4));
-        // configure for maxConcurrentByGroup. There are two groups, so now we can
-        // get up to 6 maxConcurrent (3 for each group)
-        maxActual = 0;
-        expect(
-          (await FileDownloader().configure(
-            globalConfig: (Config.holdingQueue, (null, null, 3)),
-          )).toString(),
-          equals('[(holdingQueue, )]'),
-        );
-        await runTest();
-        expect(maxActual, greaterThan(3));
-        expect(maxActual, lessThan(7));
-        await waitForTasksToClear();
-      },
-    );
-
-    test(
-      'holdingQueue allTaskIds and allTasks',
-      timeout: const Timeout(Duration(minutes: 2)),
-      () async {
-        expect(
-          (await FileDownloader().configure(
-            globalConfig: (Config.holdingQueue, (1, null, null)),
-          )).toString(),
-          equals('[(holdingQueue, )]'),
-        );
-        final taskIds = <String>[];
-        for (var n = 0; n < 10; n++) {
-          final downloadTask = DownloadTask(url: urlWithContentLength);
-          taskIds.add(downloadTask.taskId);
-          print('Enqueuing ${downloadTask.taskId}');
-          FileDownloader().enqueue(downloadTask);
-        }
-        await Future.delayed(const Duration(milliseconds: 100));
-        expect((await FileDownloader().allTaskIds()).length, equals(10));
-        expect((await FileDownloader().allTasks()).length, equals(10));
-        expect(
-          await FileDownloader().allTaskIds(group: 'non-existent'),
-          isEmpty,
-        );
-        await waitForTasksToClear();
-      },
-    );
-
-    test(
-      'holdingQueue cancel tasks',
-      timeout: const Timeout(Duration(minutes: 2)),
-      () async {
-        // wait for all tasks to finish (there is often carry-over from the
-        // preceding test
-        await waitForTasksToClear();
-        expect(
-          (await FileDownloader().configure(
-            globalConfig: (Config.holdingQueue, (1, null, null)),
-          )).toString(),
-          equals('[(holdingQueue, )]'),
-        );
-        var cancelCount = 0;
-        var completeCount = 0;
-        FileDownloader().registerCallbacks(
-          taskStatusCallback: (update) {
-            if (update.status == TaskStatus.canceled) cancelCount++;
-            if (update.status == TaskStatus.complete) completeCount++;
-          },
-        );
-        final taskIds = <String>[];
-        for (var n = 0; n < 10; n++) {
-          final downloadTask = DownloadTask(url: urlWithContentLength);
-          taskIds.add(downloadTask.taskId);
-          print('Enqueuing ${downloadTask.taskId}');
-          FileDownloader().enqueue(downloadTask);
-        }
-        await Future.delayed(const Duration(milliseconds: 200));
-        expect(await FileDownloader().cancelTasksWithIds(taskIds), isTrue);
-        await Future.delayed(const Duration(milliseconds: 1500));
-        expect(await FileDownloader().allTaskIds(), isEmpty);
-        expect(cancelCount, greaterThan(2));
-        expect(cancelCount + completeCount, equals(10));
-        await waitForTasksToClear();
-      },
-    );
-
-    test(
-      'holdingQueue enqueue',
-      timeout: const Timeout(Duration(minutes: 2)),
-      () async {
-        await waitForTasksToClear();
-        expect(
-          (await FileDownloader().configure(
-            globalConfig: (Config.holdingQueue, (1, null, null)),
-          )).toString(),
-          equals('[(holdingQueue, )]'),
-        );
-        var enqueueCount = 0;
-        FileDownloader().registerCallbacks(
-          taskStatusCallback: (update) {
-            if (update.status == TaskStatus.enqueued) enqueueCount++;
-          },
-        );
-        for (var n = 0; n < 10; n++) {
-          final downloadTask = DownloadTask(url: urlWithContentLength);
-          await FileDownloader().enqueue(downloadTask);
-        }
-        await Future.delayed(const Duration(seconds: 2));
-        expect(enqueueCount, equals(10));
-        await waitForTasksToClear();
-      },
-    );
-
-    test(
-      'holdingQueue respects maxConcurrent across requireWiFi changes',
-      timeout: const Timeout(Duration(minutes: 5)),
-      skip: !Platform.isAndroid,
-      () async {
-        // the test server holds each upload's response for 15s, and counts it
-        // as in flight only while the client stays connected
-        const stallFilename = 'holding_queue_stall.bin';
-        final stallFile = File(
-          join((await getApplicationDocumentsDirectory()).path, stallFilename),
-        )..writeAsBytesSync(List<int>.filled(300 * 1024, 65));
-        addTearDown(stallFile.deleteSync);
-        await expectHoldingQueueCapAcrossRequireWiFiChanges(
-          () => UploadTask(
-            url: uploadHoldTestUrl,
-            filename: stallFilename,
-            post: 'binary',
-          ),
-          alsoRestartUploads: true,
-        );
-      },
-    );
-
-    test(
-      'holdingQueue respects maxConcurrent when running downloads are rescheduled',
-      timeout: const Timeout(Duration(minutes: 6)),
-      skip: !Platform.isAndroid,
-      () => expectHoldingQueueCapAcrossRequireWiFiChanges(
-        () => DownloadTask(url: urlWithLongContentLength, allowPause: true),
-      ),
-    );
-  });
-
   group('Task functions', () {
     test(
       'baseDirectoryPath',
@@ -5289,13 +4875,6 @@ void main() {
   });
 }
 
-Future<void> waitForTasksToClear() async {
-  while ((await FileDownloader().allTaskIds()).isNotEmpty) {
-    print('Waiting to clear all tasks');
-    await Future.delayed(const Duration(seconds: 1));
-  }
-}
-
 Future<void> deleteOld5MbDownloads() async {
   var t = DownloadTask(url: urlWithContentLength, filename: '5MB-test.ZIP');
   try {
@@ -5311,8 +4890,6 @@ Future<void> deleteOld5MbDownloads() async {
   } catch (e) {}
 }
 
-/// Helper: make sure [task] is set as desired, and this will enqueue, wait for
-/// complete, and return true if file is at the desired [path]
 Future<void> enqueueAndFileExists(String path) async {
   print('enqueueAndFileExists with path $path');
   statusCallbackCounter = 0;
@@ -5331,140 +4908,4 @@ Future<void> enqueueAndFileExists(String path) async {
   } on FileSystemException {}
   // Expect 3 status callbacks: enqueued + running + complete
   expect(statusCallbackCounter, equals(3));
-}
-
-/// Expects the holdingQueue limit to hold while the requireWiFi requirement
-/// flips for all tasks, and the queue to drain afterwards
-Future<void> expectHoldingQueueCapAcrossRequireWiFiChanges(
-  Task Function() createTask, {
-  bool alsoRestartUploads = false,
-  Duration drainTimeout = const Duration(minutes: 4),
-}) async {
-  await waitForTasksToClear();
-  const maxConcurrent = 3;
-  const numTasks = 12;
-  expect(
-    (await FileDownloader().configure(
-      globalConfig: (Config.holdingQueue, (maxConcurrent, null, null)),
-    )).toString(),
-    equals('[(holdingQueue, )]'),
-  );
-  // every status in arrival order, with whether it came after the flips
-  final statuses = <(String, TaskStatus, bool)>[];
-  var flipsDone = false;
-  final latestStatus = <String, TaskStatus>{};
-  final drained = Completer<void>();
-  FileDownloader().registerCallbacks(
-    taskStatusCallback: (update) {
-      statuses.add((update.task.taskId, update.status, flipsDone));
-      latestStatus[update.task.taskId] = update.status;
-      // a restarted upload's old run reports its own final status
-      if (latestStatus.length == numTasks &&
-          latestStatus.values.every((s) => s == TaskStatus.complete) &&
-          !drained.isCompleted) {
-        drained.complete();
-      }
-    },
-  );
-  await _maxUploadsAtServer(); // resets the test server's maximum
-  for (var n = 0; n < numTasks; n++) {
-    await FileDownloader().enqueue(createTask());
-  }
-  await Future.delayed(const Duration(seconds: 3));
-  final (maxRunningBeforeFlips, _) = _maxRunning(statuses);
-  expect(
-    maxRunningBeforeFlips,
-    greaterThan(0),
-    reason: 'no task reported running, so the cap check proves nothing',
-  );
-  expect(maxRunningBeforeFlips, lessThanOrEqualTo(maxConcurrent));
-  // each change flips the requirement for every task, so all are re-enqueued
-  addTearDown(() => FileDownloader().requireWiFi(RequireWiFi.asSetByTask));
-  for (var n = 0; n < 3; n++) {
-    await FileDownloader().requireWiFi(
-      RequireWiFi.forAllTasks,
-      alsoRestartUploads: alsoRestartUploads,
-    );
-    await Future.delayed(const Duration(seconds: 3));
-    await FileDownloader().requireWiFi(
-      RequireWiFi.forNoTasks,
-      alsoRestartUploads: alsoRestartUploads,
-    );
-    await Future.delayed(const Duration(seconds: 3));
-  }
-  flipsDone = true;
-  await drained.future.timeout(
-    drainTimeout,
-    onTimeout: () => fail('queue did not drain: $latestStatus'),
-  );
-  final (maxRunning, maxRunningAfterFlips) = _maxRunning(statuses);
-  // the status updates can't show a canceled upload that keeps transferring,
-  // the test server can
-  final maxUploadsAtServer = await _maxUploadsAtServer();
-  final counts =
-      'maxRunning $maxRunning, maxUploadsAtServer $maxUploadsAtServer';
-  expect(maxRunning, lessThanOrEqualTo(maxConcurrent), reason: counts);
-  expect(maxUploadsAtServer, lessThanOrEqualTo(maxConcurrent), reason: counts);
-  expect(
-    maxRunningAfterFlips,
-    equals(maxConcurrent),
-    reason:
-        'fewer than maxConcurrent tasks ran after the flips, so a slot was '
-        'not released',
-  );
-  // every slot is free again, so a new batch runs maxConcurrent at once
-  final batchStart = statuses.length;
-  for (var n = 0; n < maxConcurrent; n++) {
-    await FileDownloader().enqueue(createTask());
-  }
-  await waitForTasksToClear();
-  final (maxRunningInNewBatch, _) = _maxRunning(statuses.sublist(batchStart));
-  expect(
-    maxRunningInNewBatch,
-    equals(maxConcurrent),
-    reason:
-        'fewer than maxConcurrent tasks ran after the drain, so a slot was '
-        'not released',
-  );
-}
-
-/// Returns the most uploads the test server received at once since the last
-/// call, and resets that maximum
-Future<int> _maxUploadsAtServer() async {
-  final response = await FileDownloader().request(
-    Request(url: uploadConcurrencyTestUrl),
-  );
-  return int.parse(response.body);
-}
-
-/// Replays [statuses] and returns the most tasks running at once, overall and
-/// as counted at runs starting after the flips (below maxConcurrent if a slot
-/// is never released)
-///
-/// A run ends when its task is enqueued again or at the task's last final
-/// status. An earlier final status comes from an old run of a restarted
-/// upload, which can finish after the task's new run has started
-(int, int) _maxRunning(List<(String, TaskStatus, bool)> statuses) {
-  final lastFinal = <String, int>{};
-  for (var i = 0; i < statuses.length; i++) {
-    if (statuses[i].$2.isFinalState) {
-      lastFinal[statuses[i].$1] = i;
-    }
-  }
-  final running = <String>{};
-  var maxRunning = 0;
-  var maxRunningAfterFlips = 0;
-  for (var i = 0; i < statuses.length; i++) {
-    final (taskId, status, afterFlips) = statuses[i];
-    if (status == TaskStatus.running) {
-      running.add(taskId);
-      if (afterFlips) {
-        maxRunningAfterFlips = max(maxRunningAfterFlips, running.length);
-      }
-    } else if (status == TaskStatus.enqueued || lastFinal[taskId] == i) {
-      running.remove(taskId);
-    }
-    maxRunning = max(maxRunning, running.length);
-  }
-  return (maxRunning, maxRunningAfterFlips);
 }

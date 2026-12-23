@@ -1,33 +1,18 @@
 package com.bbflight.background_downloader
 
-import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.job.JobInfo
+import android.app.Notification
+import android.app.NotificationManager
 import android.app.job.JobScheduler
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.net.NetworkCapabilities
+import android.content.pm.ApplicationInfo
 import android.net.NetworkRequest
 import android.os.Build
-import android.Manifest
-import android.content.pm.PackageManager
-import androidx.core.content.ContextCompat
-import android.os.PersistableBundle
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.edit
 import androidx.preference.PreferenceManager
-import androidx.work.Constraints
-import androidx.work.Data
-import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
-import com.bbflight.background_downloader.BDPlugin.Companion.backgroundChannel
-import com.bbflight.background_downloader.TaskWorker.Companion.processStatusUpdate
-import com.bbflight.background_downloader.TaskWorker.Companion.taskToJsonString
-import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -46,18 +31,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import java.lang.Long.min
-import java.net.MalformedURLException
-import java.net.URL
-import java.net.URLDecoder
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.locks.ReentrantReadWriteLock
-import kotlin.concurrent.read
-import kotlin.concurrent.write
-import androidx.work.OneTimeWorkRequest
 
 
 /**
@@ -66,11 +41,44 @@ import androidx.work.OneTimeWorkRequest
 class MethodCallException(val errorCode: String, val errorMessage: String?, val errorDetails: Any?) :
     Exception(errorMessage)
 
+internal data class ParsedTaskRecordDelete(
+    val taskId: String?,
+    val group: String?,
+    val taskIds: List<String>?
+)
+
+internal fun parseTaskRecordDeleteArgs(arguments: Any?): ParsedTaskRecordDelete? {
+    val args = arguments as? List<*> ?: return null
+    if (args.size != 3) return null
+    val rawTaskId = args[0]
+    if (rawTaskId != null && rawTaskId !is String) return null
+    val rawGroup = args[1]
+    if (rawGroup != null && rawGroup !is String) return null
+    val rawTaskIds = args[2]
+    val taskIds: List<String>? = when (rawTaskIds) {
+        null -> null
+        is List<*> -> {
+            val parsed = ArrayList<String>(rawTaskIds.size)
+            for (item in rawTaskIds) {
+                val str = item as? String ?: return null
+                parsed.add(str)
+            }
+            parsed
+        }
+        else -> return null
+    }
+    return ParsedTaskRecordDelete(
+        taskId = rawTaskId,
+        group = rawGroup,
+        taskIds = taskIds
+    )
+}
+
 /**
  * Entry-point for Android native side of the plugin
  *
- * Manages the WorkManager task queue and the interface to Dart. Actual work is done in
- * [TaskWorker]
+ * Manages the task coordinator bridge and the interface to Dart. Actual transfer work runs in
+ * [TransferWorker] and [UIDTJobService].
  */
 @Suppress("ConstPropertyName")
 class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
@@ -86,6 +94,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             "com.bbflight.background_downloader.requireWifi"
         const val keyCallbackDispatcherRawHandle =
             "com.bbflight.background_downloader.callbackDispatcherRawHandle"
+        const val keyLogicalTaskHandlers =
+            "com.bbflight.background_downloader.logicalTaskHandlers"
         const val keyConfigForegroundFileSize =
             "com.bbflight.background_downloader.config.foregroundFileSize"
         const val keyConfigProxyAddress = "com.bbflight.background_downloader.config.proxyAddress"
@@ -101,245 +111,155 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             "com.bbflight.background_downloader.config.skipExistingFiles"
         const val keyConfigTempFilePath =
             "com.bbflight.background_downloader.config.tempFilePath"
+        const val keyConfigHoldingQueueActive =
+            "com.bbflight.background_downloader.config.holdingQueueActive"
+        const val keyConfigHoldingQueueMaxConcurrent =
+            "com.bbflight.background_downloader.config.holdingQueueMaxConcurrent"
+        const val keyConfigHoldingQueueMaxConcurrentByHost =
+            "com.bbflight.background_downloader.config.holdingQueueMaxConcurrentByHost"
+        const val keyConfigHoldingQueueMaxConcurrentByGroup =
+            "com.bbflight.background_downloader.config.holdingQueueMaxConcurrentByGroup"
 
-
-        @SuppressLint("StaticFieldLeak")
         var notificationButtonText =
             Collections.synchronizedMap(mutableMapOf<String, String>()) // for localization
         var firstBackgroundChannel: MethodChannel? = null
-        var bgChannelByTaskId = Collections.synchronizedMap(mutableMapOf<String, MethodChannel>())
-        var flutterEngineByTaskId =
-            Collections.synchronizedMap(mutableMapOf<String, FlutterEngine>())
+        val bgChannelByTaskId = ConcurrentHashMap<String, MethodChannel>()
         var requireWifi = RequireWiFi.asSetByTask // global setting
-        val localResumeData =
-            Collections.synchronizedMap(mutableMapOf<String, ResumeData>()) // by taskId, for pause notifications
-        // MutableMap, so contains checks keys: ConcurrentHashMap.contains checks values
-        val cancelUpdateSentForTaskId: MutableMap<String, Long> =
-            ConcurrentHashMap<String, Long>() // <taskId, timeMillis>
-        val pausedTaskIds =
-            Collections.synchronizedSet(mutableSetOf<String>()) // <taskId>, acts as flag
-        val canceledTaskIds =
-            Collections.synchronizedSet(mutableSetOf<String>()) // <taskId>, acts as flag
         val parallelDownloadTaskWorkers =
             Collections.synchronizedMap(HashMap<String, ParallelDownloadTaskRunner>())
-        val tasksToReEnqueue =
-            Collections.synchronizedSet(mutableSetOf<Task>()) // for when WiFi requirement changes
-        val slotReleasedRunIds: MutableSet<String> =
-            ConcurrentHashMap.newKeySet() // <runId> of canceled runs whose holding queue slot was released
-        val startedRunIds: MutableSet<String> =
-            ConcurrentHashMap.newKeySet() // <runId> of runs that release their own slot when they end
         val notificationConfigJsonStrings =
             Collections.synchronizedMap(mutableMapOf<String, String>()) // by taskId
         var forceFailPostOnBackgroundChannel = false
-        val prefsLock = ReentrantReadWriteLock()
         val remainingBytesToDownload =
-            Collections.synchronizedMap(mutableMapOf<String, Long>()) // <taskId, size>
+            ConcurrentHashMap<String, Long>() // <taskId, size>
         var haveLoggedProxyMessage = false
-        var holdingQueue: HoldingQueue? = null
+        @Volatile
+        var customSslSocketFactory: javax.net.ssl.SSLSocketFactory? = null
+        val isCreatingHeadlessCallbackEngine = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val canResumeLock = Any()
+        private val taskCanResumeById = HashMap<String, Boolean>()
+        private val canResumeWaiters = HashMap<String, MutableList<CompletableDeferred<Boolean>>>()
 
-        /**
-         * Enqueue a WorkManager task based on the provided parameters
-         */
-        suspend fun doEnqueue(
-            context: Context,
-            task: Task,
-            notificationConfigJsonString: String?,
-            resumeData: ResumeData?,
-            initialDelayMillis: Long = 0,
-            plugin: BDPlugin? = null
-        ): Boolean {
-            val expedited = task.priority < 5 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-            val actualDelayMillis = if (initialDelayMillis > 0 && expedited) {
-                kotlinx.coroutines.delay(initialDelayMillis)
-                0L
-            } else {
-                initialDelayMillis
+        internal fun setTaskCanResume(taskId: String, canResume: Boolean) {
+            val waiters = synchronized(canResumeLock) {
+                taskCanResumeById[taskId] = canResume
+                canResumeWaiters.remove(taskId)
             }
+            waiters?.forEach { it.complete(canResume) }
+        }
 
-            Log.i(TAG, "Enqueuing task with id ${task.taskId}")
-            // store backgroundChannel to be used by this task
-            val bgChannel = backgroundChannel(plugin)
-            if (bgChannel != null) {
-                bgChannelByTaskId[task.taskId] = bgChannel
-            } else {
-                Log.w(TAG, "Could not find backgroundChannel for taskId ${task.taskId}")
+        internal fun getTaskCanResume(taskId: String): Boolean? =
+            synchronized(canResumeLock) { taskCanResumeById[taskId] }
+
+        internal fun clearTaskCanResume(taskId: String, completeWaitersWith: Boolean) {
+            val waiters = synchronized(canResumeLock) {
+                taskCanResumeById.remove(taskId)
+                canResumeWaiters.remove(taskId)
             }
-            holdingQueue?.hostByTaskId?.set(
-                task.taskId,
-                task.host()
-            ) // store host if we have a HoldingQueue
-            canceledTaskIds.remove(task.taskId) // reset flag
-            cancelUpdateSentForTaskId.remove(task.taskId) // reset flag
-            
-            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-            val runInForegroundFileSize = prefs.getInt(keyConfigForegroundFileSize, -1)
-            // UIDT (JobScheduler) is used only if task priority is 0 (max priority)
-            // and notificationConfigJsonString is set (required for foreground)
-            // and API level is >= 34 (Upside Down Cake)
-            var useJobScheduler = task.priority == 0 &&
-                                  notificationConfigJsonString != null && 
-                                  Build.VERSION.SDK_INT >= 34
-            if (useJobScheduler) {
-                // UIDT requires the RUN_USER_INITIATED_JOBS permission. If not granted, fallback to WorkManager.
-                val permissionStatus = ContextCompat.checkSelfPermission(context, Manifest.permission.RUN_USER_INITIATED_JOBS)
-                if (permissionStatus != PackageManager.PERMISSION_GRANTED) {
-                    Log.w(TAG, "RUN_USER_INITIATED_JOBS permission not granted, falling back to WorkManager for task ${task.taskId}")
-                    useJobScheduler = false
+            waiters?.forEach { it.complete(completeWaitersWith) }
+        }
+
+        internal fun removeCachedTaskCanResumeIfFalse(taskId: String) {
+            synchronized(canResumeLock) {
+                if (taskCanResumeById[taskId] == false && canResumeWaiters[taskId].isNullOrEmpty()) {
+                    taskCanResumeById.remove(taskId)
                 }
             }
+        }
 
-            val taskRequiresWifi = taskRequiresWifi(task)
-
-            var success = false
-            if (useJobScheduler) {
-                try {
-                    val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-                    val componentName = ComponentName(context, UIDTJobService::class.java)
-                    val extras = PersistableBundle().apply {
-                        putString(TaskWorker.keyTask, taskToJsonString(task))
-                        if (notificationConfigJsonString != null) {
-                            putString(TaskWorker.keyNotificationConfig, notificationConfigJsonString)
-                        }
-                        if (resumeData != null) {
-                            putString(TaskWorker.keyResumeDataData, resumeData.data)
-                            putLong(TaskWorker.keyStartByte, resumeData.requiredStartByte)
-                            putString(TaskWorker.keyETag, resumeData.eTag)
-                        }
-                    }
-                    
-                    val jobInfoBuilder = JobInfo.Builder(task.taskId.hashCode(), componentName)
-                        .setRequiresCharging(false)
-                        .setExtras(extras)
-                        // A job that lost its network is run again once the network is back
-                        // (see UIDTJobService.onStopJob), but not before this backoff. 10
-                        // seconds is the shortest, the default is 30
-                        .setBackoffCriteria(10_000L, JobInfo.BACKOFF_POLICY_LINEAR)
-
-                    if (taskRequiresWifi) {
-                        if (Build.VERSION.SDK_INT >= 28) {
-                            jobInfoBuilder.setRequiredNetwork(wifiNetworkRequest())
-                        } else {
-                            jobInfoBuilder.setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
-                        }
-                    } else {
-                        jobInfoBuilder.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    }
-                    
-                    if (Build.VERSION.SDK_INT >= 34) {
-                        jobInfoBuilder.setUserInitiated(true)
-                        // Provide a default estimate if actual size is unknown to help OS scheduling
-                        jobInfoBuilder.setEstimatedNetworkBytes(1024L * 1024L * 10L, JobInfo.NETWORK_BYTES_UNKNOWN.toLong())
-                    }
-
-                    if (actualDelayMillis > 0L && Build.VERSION.SDK_INT < 34) {
-                        jobInfoBuilder.setMinimumLatency(actualDelayMillis)
-                    }
-                    
-                    val result = jobScheduler.schedule(jobInfoBuilder.build())
-                    success = (result == JobScheduler.RESULT_SUCCESS)
-                    if (!success) {
-                        Log.w(TAG, "Unable to schedule JobScheduler job for taskId ${task.taskId}, falling back to WorkManager")
-                        useJobScheduler = false
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Exception scheduling JobScheduler job for taskId ${task.taskId}, falling back to WorkManager", e)
-                    useJobScheduler = false
+        internal fun registerCanResumeWaiterForTesting(
+            taskId: String,
+            deferred: CompletableDeferred<Boolean>
+        ) {
+            synchronized(canResumeLock) {
+                val list = canResumeWaiters[taskId]
+                if (list != null) {
+                    list.add(deferred)
+                } else {
+                    canResumeWaiters[taskId] = mutableListOf(deferred)
                 }
             }
-            if (!useJobScheduler) {
-                // Use WorkManager
-                val dataBuilder = Data.Builder().putString(TaskWorker.keyTask, taskToJsonString(task))
-                if (notificationConfigJsonString != null) {
-                    dataBuilder.putString(
-                        TaskWorker.keyNotificationConfig,
-                        notificationConfigJsonString
-                    )
-                    notificationConfigJsonStrings[task.taskId] = notificationConfigJsonString
-                }
-                if (resumeData != null) {
-                    dataBuilder.putString(TaskWorker.keyResumeDataData, resumeData.data)
-                        .putLong(TaskWorker.keyStartByte, resumeData.requiredStartByte)
-                        .putString(TaskWorker.keyETag, resumeData.eTag)
-                }
-                val data = dataBuilder.build()
-                
-                val constraints = Constraints.Builder().apply {
-                    if (taskRequiresWifi) {
-                        if (Build.VERSION.SDK_INT >= 28) {
-                            setRequiredNetworkRequest(wifiNetworkRequest(), NetworkType.UNMETERED)
-                        } else {
-                            setRequiredNetworkType(NetworkType.UNMETERED)
-                        }
-                    } else {
-                        setRequiredNetworkType(NetworkType.CONNECTED)
-                    }
-                }.build()
-                val requestBuilder: OneTimeWorkRequest.Builder =
-                    createRequestBuilder(task, data, constraints) ?: return false
-                if (actualDelayMillis != 0L) {
-                    requestBuilder.setInitialDelay(actualDelayMillis, TimeUnit.MILLISECONDS)
-                }
+        }
 
-                if (expedited) {
-                    requestBuilder.setExpedited(policy = OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                }
-                val workManager = WorkManager.getInstance(context)
-                success = try {
-                    val operation = try {
-                        workManager.enqueue(requestBuilder.build())
-                    } catch (e: Exception) {
-                         if (expedited) {
-                             Log.i(TAG, "Could not enqueue expedited task, falling back to non-expedited")
-                             val nonExpeditedRequestBuilder =
-                                 createRequestBuilder(task, data, constraints) ?: throw e
-                             if (actualDelayMillis != 0L) {
-                                 nonExpeditedRequestBuilder.setInitialDelay(
-                                     actualDelayMillis,
-                                     TimeUnit.MILLISECONDS
-                                 )
-                             }
-                             workManager.enqueue(nonExpeditedRequestBuilder.build())
-                         } else {
-                             throw e
-                         }
-                    }
-                    operation.result.get()
-                    true
-                } catch (_: Throwable) {
-                    Log.w(
-                        TAG,
-                        "Unable to start background request for taskId ${task.taskId}"
-                    )
-                    false
-                }
+        internal suspend fun awaitTaskCanResume(context: Context, task: Task): Boolean {
+            val appContext = context.applicationContext
+            val taskId = task.taskId
+            if (TaskCoordinator.hasResumeData(appContext, taskId)) {
+                return true
             }
-
-            if (success) {
-                if (initialDelayMillis != 0L) {
-                    delay(min(100L, initialDelayMillis))
+            getTaskCanResume(taskId)?.let { return it }
+            if (!task.allowPause) {
+                return false
+            }
+            val deferred = CompletableDeferred<Boolean>()
+            val existing = synchronized(canResumeLock) {
+                taskCanResumeById[taskId]?.let { return@synchronized it }
+                val list = canResumeWaiters[taskId]
+                if (list != null) {
+                    list.add(deferred)
+                } else {
+                    canResumeWaiters[taskId] = mutableListOf(deferred)
                 }
-                if (holdingQueue?.enqueuedTaskIds?.contains(task.taskId) != true)
-                    processStatusUpdate(task, TaskStatus.enqueued, prefs, context = context)
-
-                // Register the enqueue with the NotificationService
-                NotificationService.registerEnqueue(
-                    EnqueueItem(
-                        context = context,
-                        task = task,
-                        notificationConfigJsonString = notificationConfigJsonString
-                    ), success = true
-                )
-                // store Task in persistent storage, as Json representation keyed by taskId
-                prefsLock.write {
-                    val tasksMap = getTaskMap(prefs)
-                    tasksMap[task.taskId] = task
-                    prefs.edit {
-                        putString(keyTasksMap, bdJson.encodeToString(tasksMap))
+                null
+            }
+            if (existing != null) {
+                return existing
+            }
+            if (TaskCoordinator.hasResumeData(appContext, taskId)) {
+                synchronized(canResumeLock) {
+                    canResumeWaiters[taskId]?.remove(deferred)
+                    if (canResumeWaiters[taskId]?.isEmpty() == true) {
+                        canResumeWaiters.remove(taskId)
                     }
                 }
                 return true
             }
-            return false
+            val isActive = TaskCoordinator.isTaskActive(appContext, taskId)
+            val shortCircuit: Boolean? = synchronized(canResumeLock) {
+                taskCanResumeById[taskId]?.also {
+                    canResumeWaiters[taskId]?.remove(deferred)
+                    if (canResumeWaiters[taskId]?.isEmpty() == true) {
+                        canResumeWaiters.remove(taskId)
+                    }
+                } ?: if (!deferred.isCompleted && !isActive) {
+                    canResumeWaiters[taskId]?.remove(deferred)
+                    if (canResumeWaiters[taskId]?.isEmpty() == true) {
+                        canResumeWaiters.remove(taskId)
+                    }
+                    false
+                } else {
+                    null
+                }
+            }
+            if (shortCircuit != null) {
+                return if (shortCircuit) true else TaskCoordinator.hasResumeData(appContext, taskId)
+            }
+            return deferred.await()
+        }
+
+        internal suspend fun pauseSingleTask(context: Context, taskId: String): Boolean =
+            TaskCoordinator.pause(context, taskId)
+
+        internal suspend fun enqueueChunkTask(
+            context: Context,
+            chunkTask: Task,
+            resumeData: ResumeData?
+        ): Boolean = TaskCoordinator.submit(
+            context = context,
+            task = chunkTask,
+            notificationConfigJsonString = null,
+            resumeData = resumeData,
+            bypassHoldingQueue = true,
+            bypassGates = true,
+            skipEnqueuedStatusUpdate = true
+        )
+
+        internal fun deleteTempFilesForResumeData(
+            context: Context,
+            task: Task,
+            resumeData: ResumeData?
+        ) {
+            TaskCoordinator.deleteTempFilesForResumeData(context, task, resumeData)
         }
 
         /** True if task requires WiFi, based on global and task-specific settings */
@@ -347,234 +267,12 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             return (requireWifi == RequireWiFi.forAllTasks || (requireWifi == RequireWiFi.asSetByTask && task.requiresWiFi))
         }
 
-        /**
-         * Create a NetworkRequest requiring Wi-Fi and internet capability
-         *
-         * [NetworkRequest.Builder] requires NET_CAPABILITY_NOT_VPN by default, which would
-         * block the task whenever a VPN is active. A VPN network reports the transport of its
-         * underlying network, so VPNs running over Wi-Fi are allowed while VPNs over cellular
-         * still do not satisfy the request
-         */
-        private fun wifiNetworkRequest(): NetworkRequest =
-            NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build()
-
-        /**
-         * Create a [OneTimeWorkRequestBuilder] for the given [task], [data] and [constraints]
-         *
-         * Returns the builder, or null if the task type is unknown
-         */
-        private fun createRequestBuilder(
-            task: Task,
-            data: Data,
-            constraints: Constraints
-        ): OneTimeWorkRequest.Builder? {
-            val requestBuilder = when (task.taskType) {
-                "ParallelDownloadTask" -> OneTimeWorkRequestBuilder<ParallelDownloadTaskWorker>()
-                "DownloadTask" -> OneTimeWorkRequestBuilder<DownloadTaskWorker>()
-                "UriDownloadTask" -> OneTimeWorkRequestBuilder<DownloadTaskWorker>()
-                "UploadTask" -> OneTimeWorkRequestBuilder<UploadTaskWorker>()
-                "UriUploadTask" -> OneTimeWorkRequestBuilder<UploadTaskWorker>()
-                "MultiUploadTask" -> OneTimeWorkRequestBuilder<UploadTaskWorker>()
-                "DataTask" -> OneTimeWorkRequestBuilder<DataTaskWorker>()
-                else -> {
-                    Log.w(TAG, "Unknown taskType: ${task.taskType}")
-                    return null
-                }
-            }
-            requestBuilder.setInputData(data)
-                .setConstraints(constraints).addTag(TAG).addTag("taskId=${task.taskId}")
-                .addTag("group=${task.group}")
-            return requestBuilder
-        }
+        internal fun wifiNetworkRequest(): NetworkRequest =
+            TransferDispatcher.wifiNetworkRequest()
 
         /** cancel tasks with [taskIds] and return true if successful */
-        suspend fun cancelTasksWithIds(context: Context, taskIds: Iterable<String>): Boolean {
-            val workManager = WorkManager.getInstance(context)
-            Log.v(TAG, "Canceling taskIds $taskIds")
-            holdingQueue?.stateMutex?.lock()
-            val taskIdsRemovedFromHoldingQueue =
-                holdingQueue?.cancelTasksWithIds(context, taskIds) ?: listOf()
-            val taskIdsRemaining = taskIds.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
-            var success = true
-            for (taskId in taskIdsRemaining) {
-                success = success && cancelActiveTaskWithId(context, taskId, workManager)
-            }
-            holdingQueue?.stateMutex?.unlock()
-            return success
-        }
-
-        /**
-         * Cancel task with [taskId] and return true if successful
-         *
-         * The [taskId] must be managed by the [workManager]
-         */
-        suspend fun cancelActiveTaskWithId(
-            context: Context, taskId: String, workManager: WorkManager
-        ): Boolean {
-            // cancel chunk tasks if this is a ParallelDownloadTask
-            parallelDownloadTaskWorkers[taskId]?.cancelAllChunkTasks()
-
-            var jobCanceled = false
-            if (Build.VERSION.SDK_INT >= 34) {
-                val jobScheduler =
-                    context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-                jobScheduler.getPendingJob(taskId.hashCode())?.let { jobInfo ->
-                    val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
-                    if (taskJson != null) {
-                        try {
-                            val task = bdJson.decodeFromString<Task>(taskJson)
-                            if (task.taskId == taskId) {
-                                canceledTaskIds.add(taskId)
-                                val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-                                processStatusUpdate(
-                                    task,
-                                    TaskStatus.canceled,
-                                    prefs,
-                                    context = context
-                                )
-                                holdingQueue?.taskFinished(task)
-                                // remove outstanding notification for task or group
-                                val notificationGroup =
-                                    NotificationService.groupNotificationWithTaskId(taskId)
-                                with(NotificationManagerCompat.from(context)) {
-                                    if (notificationGroup == null) {
-                                        cancel(task.taskId.hashCode())
-                                    } else {
-                                        // update notification for group
-                                        NotificationService.createUpdateNotificationWorker(
-                                            context,
-                                            bdJson.encodeToString(task),
-                                            bdJson.encodeToString(notificationGroup.notificationConfig),
-                                            TaskStatus.canceled.ordinal
-                                        )
-                                    }
-                                }
-                                jobScheduler.cancel(jobInfo.id)
-                                jobCanceled = true
-                            }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Error decoding task from JobScheduler: $e")
-                        }
-                    }
-                }
-            }
-
-            // get the workInfos for the task (should be only one)
-            val workInfos = withContext(Dispatchers.IO) {
-                workManager.getWorkInfosByTag("taskId=$taskId").get()
-            }
-            if (workInfos.isEmpty()) {
-                if (jobCanceled) return true
-                Log.d(TAG, "Could not find tasks to cancel")
-                return false
-            }
-            // send cancel update and remove notification
-            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-            val tasksMap = getTaskMap(prefs)
-            for (workInfo in workInfos) {
-                // skip WorkInfos of earlier runs, whose slot was already released
-                if (!workInfo.state.isFinished) {
-                    // send cancellation update for tasks that have not yet finished
-                    // and remove associated notification
-                    val task = tasksMap[taskId]
-                    if (task != null) {
-                        canceledTaskIds.add(task.taskId)
-                        val releaseSlot = releaseSlotAtCancel(workInfo.id.toString())
-                        processStatusUpdate(
-                            task,
-                            TaskStatus.canceled,
-                            prefs,
-                            context = context
-                        )
-                        if (releaseSlot) {
-                            holdingQueue?.taskFinished(task)
-                        }
-                        // remove outstanding notification for task or group
-                        val notificationGroup =
-                            NotificationService.groupNotificationWithTaskId(taskId)
-                        with(NotificationManagerCompat.from(context)) {
-                            if (notificationGroup == null) {
-                                cancel(task.taskId.hashCode())
-                            } else {
-                                // update notification for group
-                                NotificationService.createUpdateNotificationWorker(
-                                    context,
-                                    bdJson.encodeToString(task),
-                                    bdJson.encodeToString(notificationGroup.notificationConfig),
-                                    TaskStatus.canceled.ordinal
-                                )
-                            }
-                        }
-                    } else {
-                        Log.d(TAG, "Could not find task with taskId $taskId to cancel")
-                    }
-                }
-                val operation = workManager.cancelAllWorkByTag("taskId=$taskId")
-                try {
-                    withContext(Dispatchers.IO) {
-                        operation.result.get()
-                    }
-                } catch (_: Throwable) {
-                    Log.w(TAG, "Unable to cancel taskId $taskId in operation: $operation")
-                    return false
-                }
-            }
-            return true
-        }
-
-        /**
-         * Returns true if the holding queue slot of the canceled WorkManager run [runId] must be
-         * released now, because the run hasn't started. A run that has started releases its slot
-         * when it ends, so its transfer counts towards maxConcurrent until it stops
-         */
-        fun releaseSlotAtCancel(runId: String): Boolean {
-            if (startedRunIds.contains(runId)) {
-                return false
-            }
-            // the run can still start and finish, and must not then release the slot again,
-            // which a re-enqueued task may hold by then
-            slotReleasedRunIds.add(runId)
-            return true
-        }
-
-        /**
-         * Cancel [task] that is not active
-         *
-         * Because this [task] is not managed by a [WorkManager] it is cancelled directly. This
-         * is normally called from a notification when the task is paused (which is why it is
-         * inactive), and therefore the caller must remove the notification that triggered the
-         * cancellation. See [NotificationReceiver]
-         */
-        suspend fun cancelInactiveTask(context: Context, task: Task) {
-            Log.d(TAG, "Canceling inactive task")
-            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-            val notificationConfigJsonString = notificationConfigJsonStrings[task.taskId]
-            if (notificationConfigJsonString != null) {
-                // update the notification via an UpdateNotificationWorker
-                NotificationService.createUpdateNotificationWorker(
-                    context,
-                    bdJson.encodeToString(task),
-                    notificationConfigJsonString,
-                    TaskStatus.canceled.ordinal
-                )
-            }
-            processStatusUpdate(task, TaskStatus.canceled, prefs, context = context)
-        }
-
-        /**
-         * Pause the task with this [taskId]
-         *
-         * Marks the task for pausing, actual pausing happens in [TaskWorker]
-         */
-        @Suppress("SameReturnValue")
-        fun pauseTaskWithId(taskId: String): Boolean {
-            pausedTaskIds.add(taskId)
-            return true
-        }
+        suspend fun cancelTasksWithIds(context: Context, taskIds: Iterable<String>): Boolean =
+            TaskCoordinator.cancel(context, taskIds.toList())
 
         /**
          * Return the backgroundChannel for the given [plugin] or [taskId]
@@ -593,10 +291,16 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
     private var channel: MethodChannel? = null
     private var backgroundChannel: MethodChannel? = null
+    private var isHeadlessCallbackPlugin = false
     private lateinit var applicationContext: Context
     private lateinit var mainScope: CoroutineScope
     private lateinit var defaultScope: CoroutineScope
     private var binaryMessenger: BinaryMessenger? = null
+    private var uriUtilsChannel: MethodChannel? = null
+    private var activityBinding: ActivityPluginBinding? = null
+    private val newIntentListener = PluginRegistry.NewIntentListener { intent ->
+        handleIntent(intent)
+    }
     var activity: Activity? = null
 
 
@@ -604,6 +308,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      * Attaches the plugin to the Flutter engine and performs initialization
      */
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
+        if (isCreatingHeadlessCallbackEngine.get()) {
+            isHeadlessCallbackPlugin = true
+            return
+        }
         applicationContext = flutterPluginBinding.applicationContext
         mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         defaultScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -620,26 +328,20 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             flutterPluginBinding.binaryMessenger, "com.bbflight.background_downloader"
         )
         channel?.setMethodCallHandler(this)
-        val uriUtilsChannel = MethodChannel(
+        uriUtilsChannel = MethodChannel(
             flutterPluginBinding.binaryMessenger,
             "com.bbflight.background_downloader.uriutils"
-        )
-        uriUtilsChannel.setMethodCallHandler(UriUtilsMethodCallHelper(this))
+        ).also {
+            it.setMethodCallHandler(UriUtilsMethodCallHelper(this))
+        }
         val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
         requireWifi = RequireWiFi.entries[prefs.getInt(keyRequireWiFi, 0)]
         // Clear expired items on a background dispatcher to avoid blocking the main thread
         defaultScope.launch {
-            val workManager = WorkManager.getInstance(applicationContext)
-            val allWorkInfos = withContext(Dispatchers.IO) {
-                workManager.getWorkInfosByTag(TAG).get()
-            }
-            if (allWorkInfos.isEmpty()) {
-                prefsLock.write {
-                    // remove persistent storage if no jobs found at all
-                    prefs.edit {
-                        remove(keyTasksMap)
-                    }
-                }
+            NotificationTapStore.prune(applicationContext)
+            TaskCoordinator.reconcileRunningWithOs(applicationContext, startup = true)
+            if (TaskCoordinator.isHoldingQueueActive(applicationContext)) {
+                TaskCoordinator.advanceQueue(applicationContext)
             }
         }
     }
@@ -652,14 +354,21 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      * BackgroundChannel is set to null, and references to it removed if it no longer in use anywhere
      * */
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        if (isHeadlessCallbackPlugin) {
+            return
+        }
         mainScope.cancel()
         defaultScope.cancel()
         channel?.setMethodCallHandler(null)
         channel = null
-        bgChannelByTaskId =
-            bgChannelByTaskId.filter { it.value != backgroundChannel } as MutableMap
-        if (firstBackgroundChannel == backgroundChannel) {
-            firstBackgroundChannel = null
+        uriUtilsChannel?.setMethodCallHandler(null)
+        uriUtilsChannel = null
+        val detachedChannel = backgroundChannel
+        if (detachedChannel != null) {
+            bgChannelByTaskId.entries.removeAll { it.value == detachedChannel }
+            if (firstBackgroundChannel == detachedChannel) {
+                firstBackgroundChannel = null
+            }
         }
         backgroundChannel = null
         binaryMessenger = null
@@ -672,10 +381,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 val res: Any? = when (call.method) {
                     "enqueue" -> methodEnqueue(call)
                     "enqueueAll" -> methodEnqueueAll(call)
+                    "resume" -> methodResume(call)
+                    "taskCanResume" -> methodTaskCanResume(call)
+                    "pausedTasks" -> methodPausedTasks(call)
+                    "getResumeData" -> methodGetResumeData(call)
+                    "setResumeData" -> methodSetResumeData(call)
+                    "removeResumeData" -> methodRemoveResumeData(call)
                     "reset" -> methodReset(call)
                     "allTasks" -> methodAllTasks(call)
                     "cancelTasksWithIds" -> methodCancelTasksWithIds(call)
-                    "killTaskWithId" -> methodKillTaskWithId(call)
                     "taskForId" -> methodTaskForId(call)
                     "pause" -> methodPause(call)
                     "pauseAll" -> methodPauseAll(call)
@@ -685,19 +399,24 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     "openFile" -> methodOpenFile(call)
                     "requireWiFi" -> methodRequireWiFi(call)
                     "getRequireWiFiSetting" -> methodGetRequireWiFiSetting()
-                    // ParallelDownloadTask child updates
-                    "chunkStatusUpdate" -> methodUpdateChunkStatus(call)
-                    "chunkProgressUpdate" -> methodUpdateChunkProgress(call)
+                    // Native task_records storage (default Database backend on Android)
+                    "taskRecordStore" -> methodTaskRecordStore(call)
+                    "taskRecordGet" -> methodTaskRecordGet(call)
+                    "taskRecordGetAll" -> methodTaskRecordGetAll(call)
+                    "taskRecordDelete" -> methodTaskRecordDelete(call)
+                    "taskRecordVersion" -> methodTaskRecordVersion()
+                    "taskRecordSetMigrated" -> methodTaskRecordSetMigrated(call)
                     // Permissions
                     "permissionStatus" -> methodPermissionStatus(call)
                     "requestPermission" -> methodRequestPermission(call)
                     "shouldShowPermissionRationale" -> methodShouldShowPermissionRationale(call)
                     // internal use
-                    "popResumeData" -> methodPopResumeData()
                     "popStatusUpdates" -> methodPopStatusUpdates()
                     "popProgressUpdates" -> methodPopProgressUpdates()
                     "getTaskTimeout" -> methodGetTaskTimeout()
                     "registerCallbackDispatcher" -> methodRegisterCallbackDispatcher(call)
+                    "registerLogicalTaskHandler" -> methodRegisterLogicalTaskHandler(call)
+                    "unregisterLogicalTaskHandler" -> methodUnregisterLogicalTaskHandler(call)
                     // configuration
                     "configForegroundFileSize" -> methodConfigForegroundFileSize(call)
                     "configProxyAddress" -> methodConfigProxyAddress(call)
@@ -711,11 +430,23 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     "configSkipExistingFiles" -> methodConfigSkipExistingFiles(call)
                     "configTempFilePath" -> methodConfigTempFilePath(call)
                     "platformVersion" -> methodPlatformVersion()
-                    "forceFailPostOnBackgroundChannel" -> methodForceFailPostOnBackgroundChannel(
-                        call
-                    )
+                    "forceFailPostOnBackgroundChannel",
+                    "testSuggestedFilename",
+                    "testActiveNotifications",
+                    "testCancelAllNotifications" -> {
+                        if (!isDebuggableBuild()) {
+                            result.notImplemented()
+                            return@launch
+                        }
+                        when (call.method) {
+                            "forceFailPostOnBackgroundChannel" ->
+                                methodForceFailPostOnBackgroundChannel(call)
 
-                    "testSuggestedFilename" -> methodTestSuggestedFilename(call)
+                            "testSuggestedFilename" -> methodTestSuggestedFilename(call)
+                            "testActiveNotifications" -> methodTestActiveNotifications()
+                            else -> methodTestCancelAllNotifications()
+                        }
+                    }
 
                     else -> throw MethodCallException(
                         "notImplemented",
@@ -743,55 +474,98 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val args = call.arguments as List<*>
             val taskJsonMapString = args[0] as String
             val task = bdJson.decodeFromString<Task>(taskJsonMapString)
-            pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
             val notificationConfigJsonString = args[1] as String?
             val isResume = args.size == 5
             val resumeData: ResumeData? = if (isResume) {
-                val startByte = if (args[3] is Long) args[3] as Long else (args[3] as Int).toLong()
-                val eTag = args[4] as String?
-                ResumeData(task, args[2] as String, startByte, eTag)
+                val tempFilePath = args[2] as String
+                if (tempFilePath.isEmpty()) {
+                    null
+                } else {
+                    val startByte = if (args[3] is Long) args[3] as Long else (args[3] as Int).toLong()
+                    val eTag = args[4] as String?
+                    ResumeData(task, tempFilePath, startByte, eTag)
+                }
             } else {
                 null
             }
-            // validate the task.url
-            try {
-                URL(task.url)
-                URLDecoder.decode(task.url, "UTF-8")
-            } catch (_: MalformedURLException) {
-                Log.i(TAG, "MalformedURLException for taskId ${task.taskId}")
-                return@withContext false
-            } catch (_: IllegalArgumentException) {
-                Log.i(TAG, "Could not url-decode url for taskId ${task.taskId}")
-                return@withContext false
-            }
-            // enqueue or add to HoldingQueue
-            if (holdingQueue == null) {
-                doEnqueue(
-                    applicationContext,
-                    task,
-                    notificationConfigJsonString,
-                    resumeData,
-                    plugin = this@BDPlugin
-                )
+            enqueueValidatedTask(
+                task = task,
+                notificationConfigJsonString = notificationConfigJsonString,
+                resumeData = resumeData,
+                isResume = isResume
+            )
+        }
+
+    /**
+     * Resumes a paused or failed resumable [Task] using natively persisted [ResumeData]
+     * (or [LogicalTaskManager] state).
+     */
+    private suspend fun methodResume(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as List<*>
+            val taskJsonMapString = args[0] as String
+            val notificationConfigJsonString = args.getOrNull(1) as String?
+            val task = bdJson.decodeFromString<Task>(taskJsonMapString)
+            TaskCoordinator.resume(
+                context = applicationContext,
+                task = task,
+                notificationConfigJsonString = notificationConfigJsonString,
+                plugin = this@BDPlugin
+            )
+        }
+
+    private suspend fun enqueueValidatedTask(
+        task: Task,
+        notificationConfigJsonString: String?,
+        resumeData: ResumeData?,
+        isResume: Boolean
+    ): Boolean = TaskCoordinator.submit(
+        context = applicationContext,
+        task = task,
+        notificationConfigJsonString = notificationConfigJsonString,
+        resumeData = resumeData,
+        isResume = isResume,
+        plugin = this@BDPlugin
+    )
+
+    private suspend fun methodTaskCanResume(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val taskJsonString = call.arguments as String
+            val task = bdJson.decodeFromString<Task>(taskJsonString)
+            awaitTaskCanResume(applicationContext, task)
+        }
+
+    private suspend fun methodPausedTasks(call: MethodCall): List<String> =
+        withContext(defaultScope.coroutineContext) {
+            val group = call.arguments as String?
+            TaskCoordinator.pausedTasks(applicationContext, group)
+                .map { bdJson.encodeToString(it) }
+        }
+
+    private suspend fun methodGetResumeData(call: MethodCall): String? =
+        withContext(defaultScope.coroutineContext) {
+            val taskId = call.arguments as String
+            TaskCoordinator.getResumeData(applicationContext, taskId)
+                ?.let { bdJson.encodeToString(it) }
+        }
+
+    private suspend fun methodSetResumeData(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val raw = call.arguments as String
+            val resumeData = bdJson.decodeFromString<ResumeData>(raw)
+            TaskCoordinator.putResumeData(applicationContext, resumeData)
+            true
+        }
+
+    private suspend fun methodRemoveResumeData(call: MethodCall): Any? =
+        withContext(defaultScope.coroutineContext) {
+            val taskId = call.arguments as String?
+            if (taskId == null) {
+                TaskCoordinator.clearAllResumeData(applicationContext)
             } else {
-                Log.i(TAG, "Enqueueing task with id ${task.taskId} to the HoldingQueue")
-                holdingQueue?.add(
-                    EnqueueItem(
-                        context = applicationContext,
-                        task = task,
-                        notificationConfigJsonString = notificationConfigJsonString,
-                        resumeData = resumeData,
-                        plugin = this@BDPlugin
-                    )
-                )
-                processStatusUpdate(
-                    task,
-                    TaskStatus.enqueued,
-                    PreferenceManager.getDefaultSharedPreferences(applicationContext),
-                    context = applicationContext
-                )
-                true
+                TaskCoordinator.deleteResumeData(applicationContext, taskId)
             }
+            null
         }
 
     /**
@@ -801,7 +575,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodEnqueueAll(call: MethodCall): List<Boolean> =
         withContext(defaultScope.coroutineContext) {
-            val plugin = this@BDPlugin
             val args = call.arguments as List<*>
             val taskListJsonString = args[0] as String
             val notificationConfigListJsonString = args[1] as String
@@ -813,63 +586,28 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     )
                 val results = mutableListOf<Boolean>()
                 for ((index, task) in tasks.withIndex()) {
-                    pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
                     val notificationConfig = notificationConfigs.getOrNull(index)
                     val notificationConfigJsonString =
                         notificationConfig?.let { bdJson.encodeToString(it) }
                     var success = false
                     try {
-                        try {
-                            URL(task.url)
-                            URLDecoder.decode(task.url, "UTF-8")
-                        } catch (_: MalformedURLException) {
-                            Log.i(TAG, "MalformedURLException for taskId ${task.taskId}")
-                        results.add(false)
-                        continue
-                    } catch (_: IllegalArgumentException) {
-                        Log.i(TAG, "Could not url-decode url for taskId ${task.taskId}")
-                        results.add(false)
-                        continue
-                    }
-                    // Enqueue or add to HoldingQueue
-                    success = if (holdingQueue == null) {
-                        doEnqueue(
-                            applicationContext,
-                            task,
-                            notificationConfigJsonString,
+                        success = enqueueValidatedTask(
+                            task = task,
+                            notificationConfigJsonString = notificationConfigJsonString,
                             resumeData = null,
-                            plugin = plugin
+                            isResume = false
                         )
-                    } else {
-                        Log.i(TAG, "Enqueueing task with id ${task.taskId} to the HoldingQueue")
-                        holdingQueue?.add(
-                            EnqueueItem(
-                                context = applicationContext,
-                                task = task,
-                                notificationConfigJsonString = notificationConfigJsonString,
-                                resumeData = null,
-                                plugin = plugin
-                            )
-                        )
-                        processStatusUpdate(
-                            task,
-                            TaskStatus.enqueued,
-                            PreferenceManager.getDefaultSharedPreferences(applicationContext),
-                            context = applicationContext
-                        )
-                        true
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error processing task ${task.taskId}: ${e.message}")
                     }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error processing task ${task.taskId}: ${e.message}")
+                    results.add(success)
                 }
-                results.add(success)
+                results
+            } catch (e: Exception) {
+                Log.e(TAG, "Error decoding JSON: ${e.message}")
+                emptyList() // Return an empty list on error
             }
-            results
-        } catch (e: Exception) {
-            Log.e(TAG, "Error decoding JSON: ${e.message}")
-            emptyList() // Return an empty list on error
         }
-    }
 
     /**
      * Resets the download worker by cancelling all ongoing download tasks for the group
@@ -878,82 +616,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodReset(call: MethodCall): Int = withContext(defaultScope.coroutineContext) {
         val group = call.arguments as String
-        holdingQueue?.stateMutex?.lock()
-        var counter = holdingQueue?.cancelAllTasks(applicationContext, group) ?: 0
-        val tasksMap: MutableMap<String, Task>
-        val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-        prefsLock.read {
-            tasksMap = getTaskMap(prefs)
-        }
-        val workManager = WorkManager.getInstance(applicationContext)
-        val workInfos = workManager.getWorkInfosByTag(TAG).get()
-            .filter { !it.state.isFinished && it.tags.contains("group=$group") }
-        for (workInfo in workInfos) {
-            val tags = workInfo.tags.filter { it.contains("taskId=") }
-            if (tags.isNotEmpty()) {
-                val taskId = tags.first().substring(7)
-                val task = tasksMap[taskId]
-                if (task != null) {
-                    canceledTaskIds.add(task.taskId)
-                    val releaseSlot = releaseSlotAtCancel(workInfo.id.toString())
-                    processStatusUpdate(
-                        task,
-                        TaskStatus.canceled,
-                        prefs,
-                        context = applicationContext
-                    )
-                    if (releaseSlot) {
-                        holdingQueue?.taskFinished(task)
-                    }
-                }
-            }
-            workManager.cancelWorkById(workInfo.id)
-            counter++
-        }
-        if (Build.VERSION.SDK_INT >= 34) {
-            val jobScheduler =
-                applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-            val jobs = jobScheduler.allPendingJobs
-            for (jobInfo in jobs) {
-                val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
-                if (taskJson != null) {
-                    try {
-                        val task = bdJson.decodeFromString<Task>(taskJson)
-                        if (task.group == group) {
-                            canceledTaskIds.add(task.taskId)
-                            processStatusUpdate(
-                                task,
-                                TaskStatus.canceled,
-                                prefs,
-                                context = applicationContext
-                            )
-                            holdingQueue?.taskFinished(task)
-                            // remove outstanding notification for task or group
-                            val notificationGroup =
-                                NotificationService.groupNotificationWithTaskId(task.taskId)
-                            with(NotificationManagerCompat.from(applicationContext)) {
-                                if (notificationGroup == null) {
-                                    cancel(task.taskId.hashCode())
-                                } else {
-                                    // update notification for group
-                                    NotificationService.createUpdateNotificationWorker(
-                                        applicationContext,
-                                        bdJson.encodeToString(task),
-                                        bdJson.encodeToString(notificationGroup.notificationConfig),
-                                        TaskStatus.canceled.ordinal
-                                    )
-                                }
-                            }
-                            jobScheduler.cancel(jobInfo.id)
-                            counter++
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error decoding task from JobScheduler: $e")
-                    }
-                }
-            }
-        }
-        holdingQueue?.stateMutex?.unlock()
+        val counter = TaskCoordinator.reset(applicationContext, group)
         Log.v(TAG, "methodReset removed $counter unfinished tasks in group $group")
         counter
     }
@@ -964,53 +627,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodAllTasks(call: MethodCall): List<String> =
         withContext(defaultScope.coroutineContext) {
-            val group = call.arguments as String?
-            val tasksAsListOfJsonStrings = mutableListOf<String>()
-            holdingQueue?.stateMutex?.lock()
-            holdingQueue?.allTasks(group)
-                ?.forEach { tasksAsListOfJsonStrings.add(bdJson.encodeToString(it)) }
-            val workManager = WorkManager.getInstance(applicationContext)
-            val workInfos = workManager.getWorkInfosByTag(TAG).get()
-                .filter { !it.state.isFinished && (group == null || it.tags.contains("group=$group")) }
-            val tasksMap: MutableMap<String, Task>
-            val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-            prefsLock.read {
-                tasksMap = getTaskMap(prefs)
+            val (group, includeWaitingToRetry) = when (val args = call.arguments) {
+                is List<*> -> (args.getOrNull(0) as String?) to (args.getOrNull(1) as? Boolean ?: true)
+                is String? -> args to true
+                else -> null to true
             }
-            for (workInfo in workInfos) {
-                val tags = workInfo.tags.filter { it.contains("taskId=") }
-                if (tags.isNotEmpty()) {
-                    val taskId = tags.first().substring(7)
-                    val task = tasksMap[taskId]
-                    if (task != null) {
-                        tasksAsListOfJsonStrings.add(bdJson.encodeToString(task))
-                    }
-                }
-            }
-            if (Build.VERSION.SDK_INT >= 34) {
-                val jobScheduler =
-                    applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-                val jobs = jobScheduler.allPendingJobs
-                for (jobInfo in jobs) {
-                    val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
-                    if (taskJson != null) {
-                        try {
-                            val task = bdJson.decodeFromString<Task>(taskJson)
-                            if (group == null || task.group == group) {
-                                tasksAsListOfJsonStrings.add(taskJson)
-                            }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Error decoding task from JobScheduler: $e")
-                        }
-                    }
-                }
-            }
-            holdingQueue?.stateMutex?.unlock()
-            Log.v(
-                TAG,
-                "Returning ${tasksAsListOfJsonStrings.size} unfinished tasks in group $group"
-            )
-            tasksAsListOfJsonStrings
+            val result = TaskCoordinator.allTasks(applicationContext, group, includeWaitingToRetry)
+                .map { bdJson.encodeToString(it) }
+            Log.v(TAG, "Returning ${result.size} unfinished tasks in group $group")
+            result
         }
 
     /**
@@ -1021,36 +646,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodCancelTasksWithIds(call: MethodCall): Boolean =
         withContext(defaultScope.coroutineContext) {
             @Suppress("UNCHECKED_CAST") val taskIds = call.arguments as List<String>
-            cancelTasksWithIds(applicationContext, taskIds)
+            TaskCoordinator.cancel(applicationContext, taskIds)
         }
-
-    /**
-     * Kills task with taskId provided as argument in call
-     *
-     * Killing differs from canceling in that it only removes the task from the WorkManager
-     * schedule, without emitting any status updates. It is used to prevent the WorkManager from
-     * rescheduling WorkManager tasks that are canceled because a constraint is no longer met, e.g.
-     * network disconnect. We want to handle such errors ourselves, using our retry mechanism,
-     * and not let the WorkManager reschedule those tasks.  The killTask method is therefore called
-     * whenever a task emits a 'failed' update, as we have no way to determine if the task failed
-     * with the worker 'SUCCESS' or with the worker 'CANCELED'
-     */
-    private suspend fun methodKillTaskWithId(call: MethodCall): Any? {
-        val taskId = call.arguments as String
-        withContext(defaultScope.coroutineContext) {
-            val workManager = WorkManager.getInstance(applicationContext)
-            val operation = workManager.cancelAllWorkByTag("taskId=$taskId")
-            try {
-                operation.result.get()
-            } catch (_: Throwable) {
-                Log.w(
-                    TAG,
-                    "Could not kill task wih id $taskId in operation: $operation"
-                )
-            }
-        }
-        return null
-    }
 
     /**
      * Store the tempFilePath config in shared preferences
@@ -1067,46 +664,38 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         withContext(defaultScope.coroutineContext) {
             val taskId = call.arguments as String
             Log.v(TAG, "Returning task for taskId $taskId")
-            holdingQueue?.stateMutex?.lock()
-            var foundTask = holdingQueue?.taskForId(taskId)
-            if (foundTask == null) {
-                prefsLock.read {
-                    val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                    val tasksMap = getTaskMap(prefs)
-                    foundTask = tasksMap[taskId]
-                }
-            }
-            holdingQueue?.stateMutex?.unlock()
-            foundTask?.let { bdJson.encodeToString(it) }
+            TaskCoordinator.taskForId(applicationContext, taskId)?.let { bdJson.encodeToString(it) }
         }
 
     /**
      * Marks the taskId for pausing
      *
-     * The pause action is taken in the [TaskWorker]
+     * The pause action is taken in the [TaskWorker] or [LogicalTaskManager]
      */
-    private fun methodPause(call: MethodCall): Boolean {
-        val taskId = call.arguments as String
-        return pauseTaskWithId(taskId)
-    }
+    private suspend fun methodPause(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val taskId = call.arguments as String
+            pauseSingleTask(applicationContext, taskId)
+        }
 
     /**
      * Marks all taskIds for pausing
      */
-    private fun methodPauseAll(call: MethodCall): List<Boolean> {
-        val taskIds = call.arguments as? List<*> ?: throw MethodCallException(
-            "INVALID_ARGUMENT",
-            "Expected a list of task IDs",
-            null
-        )
-        return taskIds.map { taskId ->
-            if (taskId is String) {
-                pauseTaskWithId(taskId)
-            } else {
-                false
+    private suspend fun methodPauseAll(call: MethodCall): List<Boolean> =
+        withContext(defaultScope.coroutineContext) {
+            val taskIds = call.arguments as? List<*> ?: throw MethodCallException(
+                "INVALID_ARGUMENT",
+                "Expected a list of task IDs",
+                null
+            )
+            taskIds.map { taskId ->
+                if (taskId is String) {
+                    pauseSingleTask(applicationContext, taskId)
+                } else {
+                    false
+                }
             }
         }
-    }
 
     /**
      * Update the notification for this task
@@ -1122,63 +711,45 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val taskJsonMapString = args[0] as String
             val notificationConfigJsonString = args[1] as String
             val taskStatusOrdinal = args[2] as Int?
-            NotificationService.createUpdateNotificationWorker(
-                applicationContext,
-                taskJsonMapString,
-                notificationConfigJsonString,
-                taskStatusOrdinal
+            val task = runCatching { bdJson.decodeFromString<Task>(taskJsonMapString) }.getOrNull()
+                ?: return@withContext null
+            val taskStatus = taskStatusOrdinal?.let { TaskStatus.entries.getOrNull(it) }
+            if (taskStatus == null || taskStatus.isFinalState()) {
+                TaskCoordinator.deletePausedAndResumeData(applicationContext, task.taskId)
+            }
+            NotificationService.updateNotificationForTask(
+                context = applicationContext,
+                task = task,
+                notificationConfigJson = notificationConfigJsonString,
+                taskStatus = taskStatus
             )
             null
         }
 
 
     /**
-     * Returns a JSON String of a map of [ResumeData], keyed by taskId, that has been stored
-     * in local shared preferences because they could not be delivered to the Dart side.
-     * Local storage of this map is then cleared
-     */
-    private suspend fun methodPopResumeData(): String {
-        return withContext(defaultScope.coroutineContext) {
-            popLocalStorage(keyResumeDataMap)
-        }
-    }
-
-    /**
      * Returns a JSON String of a map of [Task] and [TaskStatus], keyed by taskId, stored
-     * in local shared preferences because they could not be delivered to the Dart side.
+     * locally because they could not be delivered to the Dart side.
      * Local storage of this map is then cleared
      */
     private suspend fun methodPopStatusUpdates(): String {
         return withContext(defaultScope.coroutineContext) {
-            popLocalStorage(keyStatusUpdateMap)
+            val map = TaskStoreProvider.getInstance(applicationContext)
+                .popAllUndeliveredEvents(TaskStoreConstants.EVENT_TYPE_STATUS)
+            bdJson.encodeToString<Map<String, String>>(map)
         }
     }
 
     /**
-     * Returns a JSON String of a map of [ResumeData], keyed by taskId, that has been stored
-     * in local shared preferences because they could not be delivered to the Dart side.
+     * Returns a JSON String of a map of [TaskProgressUpdate], keyed by taskId, that has been stored
+     * locally because they could not be delivered to the Dart side.
      * Local storage of this map is then cleared
      */
     private suspend fun methodPopProgressUpdates(): String {
         return withContext(defaultScope.coroutineContext) {
-            popLocalStorage(keyProgressUpdateMap)
-        }
-    }
-
-    /**
-     * Pops and returns locally stored data for this key as a JSON String
-     *
-     * The Json string represents a Map, keyed by TaskId, where each item is a Json representation
-     * of the object stored, e.g. a [TaskStatusUpdate]
-     */
-    private fun popLocalStorage(prefsKey: String): String {
-        return prefsLock.write {
-            val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-            val jsonString = prefs.getString(prefsKey, "{}")
-            prefs.edit {
-                remove(prefsKey)
-            }
-            jsonString ?: "{}"
+            val map = TaskStoreProvider.getInstance(applicationContext)
+                .popAllUndeliveredEvents(TaskStoreConstants.EVENT_TYPE_PROGRESS)
+            bdJson.encodeToString<Map<String, String>>(map)
         }
     }
 
@@ -1258,16 +829,30 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      * task or filename is not null
      */
     private fun methodOpenFile(call: MethodCall): Boolean {
-        val args = call.arguments as List<*>
-        val taskJsonMapString = args[0] as String?
+        val args = call.arguments as? List<*> ?: throw MethodCallException(
+            "INVALID_ARGUMENTS",
+            "Expected list arguments for openFile",
+            null
+        )
+        if (args.size < 3) {
+            throw MethodCallException("INVALID_ARGUMENTS", "Expected 3 arguments for openFile", null)
+        }
+        val taskJsonMapString = args[0] as? String
         val task =
             if (taskJsonMapString != null) bdJson.decodeFromString<Task>(taskJsonMapString) else null
-        val filePath = args[1] as String? ?: run {
-            val (_, uri) = UriUtils.unpack(task!!.filename)
-            uri?.toString() ?: task.filePath(applicationContext)
+        val explicitFilePath = args[1] as? String
+        val filePath = explicitFilePath ?: run {
+            val t = task ?: return false
+            if (t.isUriTask()) {
+                val (_, uri) = UriUtils.unpack(t.filename)
+                uri?.toString() ?: t.filePath(applicationContext)
+            } else {
+                t.filePath(applicationContext)
+            }
         }
-        val mimeType = args[2] as String? ?: getMimeType(filePath)
-        return if (activity != null) doOpenFile(activity!!, filePath, mimeType) else false
+        val mimeType = args[2] as? String ?: getMimeType(filePath)
+        val currentActivity = activity ?: return false
+        return doOpenFile(currentActivity, filePath, mimeType, if (explicitFilePath == null) task else null)
     }
 
     /**
@@ -1310,55 +895,129 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         }
     }
 
-    /**
-     * Update the status of one chunk (part of a ParallelDownloadTask), and returns
-     * the status of the parent task based on the 'sum' of its children, or null
-     * if unchanged
-     *
-     * Arguments are the parent TaskId, chunk taskId, taskStatusOrdinal
-     */
-    private suspend fun methodUpdateChunkStatus(call: MethodCall): Any? = withContext(defaultScope.coroutineContext) {
-        val args = call.arguments as List<*>
-        val taskId = args[0] as String
-        val chunkTaskId = args[1] as String
-        val statusOrdinal = args[2] as Int
-        val exceptionJson = args[3] as String?
-        try {
-            val exception = if (exceptionJson != null) {
-                bdJson.decodeFromString<TaskException>(exceptionJson)
-            } else null
-            val responseBody = args[4] as String?
-            parallelDownloadTaskWorkers[taskId]?.chunkStatusUpdate(
-                chunkTaskId,
-                TaskStatus.entries[statusOrdinal],
-                exception,
-                responseBody
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Exception $e")
-            Log.w(TAG, "exceptionJson = $exceptionJson")
-            e.printStackTrace()
-        }
-        null
-    }
+    // Native task_records SQLite backing for Dart Database / NativePersistentStorage
 
-    /**
-     * Update the progress of one chunk (part of a ParallelDownloadTask), and returns
-     * the progress of the parent task based on the average of its children
-     *
-     * Arguments are the parent [TaskId, chunk taskId, progress]
-     */
-    private suspend fun methodUpdateChunkProgress(call: MethodCall): Any? = withContext(defaultScope.coroutineContext) {
-        val args = call.arguments as List<*>
-        val taskId = args[0] as String
-        val chunkTaskId = args[1] as String
-        val progress = args[2] as Double
-        parallelDownloadTaskWorkers[taskId]?.chunkProgressUpdate(
-            chunkTaskId,
-            progress
-        )
-        null
-    }
+    private suspend fun methodTaskRecordStore(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as? List<*>
+            if (args == null || args.size < 7) {
+                throw MethodCallException(
+                    "INVALID_ARGUMENTS",
+                    "Expected 7 arguments for taskRecordStore",
+                    null
+                )
+            }
+            val taskId = args[0] as? String
+            val group = args[1] as? String
+            val statusOrdinal = (args[2] as? Number)?.toInt()
+            val progress = (args[3] as? Number)?.toDouble()
+            val expectedFileSize = (args[4] as? Number)?.toLong()
+            val creationTimeMs = (args[5] as? Number)?.toLong()
+            val recordJson = args[6] as? String
+            if (taskId == null || group == null || statusOrdinal == null || progress == null ||
+                expectedFileSize == null || creationTimeMs == null || recordJson == null
+            ) {
+                throw MethodCallException(
+                    "INVALID_ARGUMENTS",
+                    "Invalid argument types for taskRecordStore",
+                    null
+                )
+            }
+            runCatching {
+                TaskStoreProvider.getInstance(applicationContext).upsertTaskRecord(
+                    StoredTaskRecordRow(
+                        taskId = taskId,
+                        group = group,
+                        statusOrdinal = statusOrdinal,
+                        progress = progress,
+                        expectedFileSize = expectedFileSize,
+                        creationTime = creationTimeMs,
+                        recordJson = recordJson,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+            }.getOrElse { throw MethodCallException("SQLITE_ERROR", it.message, null) }
+            true
+        }
+
+    private suspend fun methodTaskRecordGet(call: MethodCall): String? =
+        withContext(defaultScope.coroutineContext) {
+            val taskId = call.arguments as? String
+                ?: throw MethodCallException("INVALID_ARGUMENTS", "Expected String taskId", null)
+            TaskStoreProvider.getInstance(applicationContext).getTaskRecord(taskId)?.recordJson
+        }
+
+    private suspend fun methodTaskRecordGetAll(call: MethodCall): List<String> =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as? List<*>
+                ?: throw MethodCallException("INVALID_ARGUMENTS", "Expected list arguments", null)
+            if (args.size < 2 || (args[0] != null && args[0] !is String) ||
+                (args[1] != null && args[1] !is Number)
+            ) {
+                throw MethodCallException(
+                    "INVALID_ARGUMENTS",
+                    "Invalid arguments for taskRecordGetAll",
+                    null
+                )
+            }
+            val group = args[0] as String?
+            val statusOrdinal = (args[1] as Number?)?.toInt()
+            TaskStoreProvider.getInstance(applicationContext)
+                .queryTaskRecords(group = group, statusOrdinal = statusOrdinal)
+                .map { it.recordJson }
+        }
+
+    private suspend fun methodTaskRecordDelete(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val req = parseTaskRecordDeleteArgs(call.arguments)
+                ?: throw MethodCallException(
+                    "INVALID_ARGUMENTS",
+                    "Invalid arguments for taskRecordDelete",
+                    null
+                )
+            val store = TaskStoreProvider.getInstance(applicationContext)
+            runCatching {
+                when {
+                    req.taskIds != null -> store.deleteTaskRecordsByIds(req.taskIds)
+                    req.taskId != null -> store.deleteTaskRecord(req.taskId)
+                    else -> store.deleteAllTaskRecords(group = req.group)
+                }
+            }.getOrElse { throw MethodCallException("SQLITE_ERROR", it.message, null) }
+            true
+        }
+
+    private suspend fun methodTaskRecordVersion(): List<Any> =
+        withContext(defaultScope.coroutineContext) {
+            val migrated = TaskStoreProvider.getInstance(applicationContext)
+                .getSetting(TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS) == "1"
+            listOf("NativeSqlite", 1, migrated)
+        }
+
+    private suspend fun methodTaskRecordSetMigrated(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val migrated = call.arguments as? Boolean
+                ?: throw MethodCallException("INVALID_ARGUMENTS", "Expected Boolean argument", null)
+            if (!migrated && !isDebuggableBuild()) {
+                throw MethodCallException(
+                    "notImplemented",
+                    "Resetting migration flag is only supported in debug builds",
+                    null
+                )
+            }
+            val store = TaskStoreProvider.getInstance(applicationContext)
+            runCatching {
+                if (migrated) {
+                    store.putSetting(
+                        TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS,
+                        "1",
+                        System.currentTimeMillis()
+                    )
+                } else {
+                    store.deleteSetting(TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS)
+                }
+            }.getOrElse { throw MethodCallException("SQLITE_ERROR", it.message, null) }
+            true
+        }
 
     /**
      * Return [PermissionStatus] for this [PermissionType]
@@ -1410,21 +1069,42 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      * that Dart is listening to the methodChannel before calling the callback.
      */
     private suspend fun methodRegisterCallbackDispatcher(call: MethodCall): Any? {
-        val handle = call.arguments as Long?
-        withContext(defaultScope.coroutineContext) {
-            PreferenceManager.getDefaultSharedPreferences(applicationContext).edit().apply {
+        val handle = (call.arguments as? Number)?.toLong()
+        return withContext(defaultScope.coroutineContext) {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+            val committed = prefs.edit().apply {
                 if (handle != null) {
                     Log.d(TAG, "Registering callbackDispatcher handle $handle")
                     putLong(keyCallbackDispatcherRawHandle, handle)
                 } else {
                     remove(keyCallbackDispatcherRawHandle)
                 }
-                apply()
-            }
+            }.commit()
+            // the Dart side keeps the handle, and stops registering it, only when this is true
+            handle != null && committed
         }
-        // the Dart side keeps the handle, and stops registering it, only when this is true
-        return handle != null
     }
+
+    private suspend fun methodRegisterLogicalTaskHandler(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as List<*>
+            val protocol = args[0] as String
+            val rawHandle = (args[1] as? Number)?.toLong() ?: return@withContext false
+            val registerPlugins = args.getOrNull(2) as? Boolean ?: false
+            LogicalTaskManager.registerHandler(
+                applicationContext,
+                protocol,
+                rawHandle,
+                registerPlugins
+            )
+        }
+
+    private suspend fun methodUnregisterLogicalTaskHandler(call: MethodCall): Any? =
+        withContext(defaultScope.coroutineContext) {
+            val protocol = call.arguments as String
+            LogicalTaskManager.unregisterHandler(applicationContext, protocol)
+            null
+        }
 
 
     /**
@@ -1486,11 +1166,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     }
 
     /**
-     * Bypass the certificate validation
+     * Bypass the certificate validation (debuggable builds only, plugin-scoped)
      */
     private suspend fun methodConfigBypassTLSCertificateValidation(): Any? {
+        if (!isDebuggableApp(applicationContext)) {
+            Log.e(TAG, "Refusing to bypass TLS certificate validation in a non-debuggable build")
+            return null
+        }
         withContext(defaultScope.coroutineContext) {
-            acceptUntrustedCertificates()
+            acceptUntrustedCertificates(applicationContext)
         }
         return null
     }
@@ -1529,18 +1213,22 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     /**
      * Configure the holding queue
      */
-    private fun methodConfigHoldingQueue(call: MethodCall): Any? {
-        val arguments = call.arguments as List<*>
-        if (arguments.isEmpty()) { // deactivate the holding queue
-            holdingQueue = null
-        } else {
-            holdingQueue = holdingQueue ?: HoldingQueue(applicationContext, WorkManager.getInstance(applicationContext))
-            holdingQueue?.maxConcurrent = arguments[0] as Int
-            holdingQueue?.maxConcurrentByHost = arguments[1] as Int
-            holdingQueue?.maxConcurrentByGroup = arguments[2] as Int
+    private suspend fun methodConfigHoldingQueue(call: MethodCall): Any? =
+        withContext(defaultScope.coroutineContext) {
+            val arguments = call.arguments as List<*>
+            if (arguments.isEmpty()) {
+                TaskCoordinator.configureHoldingQueue(applicationContext, active = false)
+            } else {
+                TaskCoordinator.configureHoldingQueue(
+                    context = applicationContext,
+                    active = true,
+                    maxConcurrent = arguments[0] as Int,
+                    maxConcurrentByHost = arguments[1] as Int,
+                    maxConcurrentByGroup = arguments[2] as Int
+                )
+            }
+            null
         }
-        return null
-    }
 
     /**
      * Return the Android API version integer as a String
@@ -1560,8 +1248,12 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      *
      * Returns suggested filename for this task, based on the task & content disposition
      */
+    private fun isDebuggableBuild(): Boolean =
+        (applicationContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
     private fun methodForceFailPostOnBackgroundChannel(call: MethodCall): Any? {
-        forceFailPostOnBackgroundChannel = call.arguments as Boolean
+        forceFailPostOnBackgroundChannel = call.arguments as? Boolean
+            ?: throw MethodCallException("INVALID_ARGUMENTS", "Expected Boolean argument", null)
         return null
     }
 
@@ -1572,15 +1264,64 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      *
      */
     private fun methodTestSuggestedFilename(call: MethodCall): String {
-        val args = call.arguments as List<*>
-        val taskJsonMapString = args[0] as String
-        val contentDisposition = args[1] as String
+        val args = call.arguments as? List<*>
+        val taskJsonMapString = args?.getOrNull(0) as? String
+        val contentDisposition = args?.getOrNull(1) as? String
+        if (taskJsonMapString == null || contentDisposition == null) {
+            throw MethodCallException(
+                "INVALID_ARGUMENTS",
+                "Expected [String, String] arguments",
+                null
+            )
+        }
         val task = bdJson.decodeFromString<Task>(taskJsonMapString)
         val h = if (contentDisposition.isNotEmpty()) mutableMapOf(
             "Content-Disposition" to mutableListOf(contentDisposition)
         ) else mutableMapOf("" to mutableListOf())
         val t = task.withSuggestedFilenameFromResponseHeaders(applicationContext, h)
         return t.filename
+    }
+
+    /**
+     * Returns currently active OS notifications for this app (for testing only)
+     */
+    private fun methodTestActiveNotifications(): List<Map<String, Any>> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return emptyList()
+        }
+        val manager =
+            applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return manager.activeNotifications.map { sbn ->
+            val notification = sbn.notification
+            val extras = notification.extras
+            val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+            val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+            val progress = extras?.getInt(Notification.EXTRA_PROGRESS, -1) ?: -1
+            val progressMax = extras?.getInt(Notification.EXTRA_PROGRESS_MAX, -1) ?: -1
+            val indeterminate =
+                extras?.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false) ?: false
+            val actions =
+                notification.actions?.map { it.title?.toString() ?: "" } ?: emptyList<String>()
+            val isForeground = (notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0
+            mapOf(
+                "id" to sbn.id,
+                "title" to title,
+                "body" to body,
+                "progress" to progress,
+                "progressMax" to progressMax,
+                "indeterminate" to indeterminate,
+                "actions" to actions,
+                "isForeground" to isForeground
+            )
+        }
+    }
+
+    /**
+     * Cancels all active OS notifications and clears notification service state (for testing only)
+     */
+    private suspend fun methodTestCancelAllNotifications(): Any? {
+        NotificationService.clearAllForTesting(applicationContext)
+        return null
     }
 
     /**
@@ -1639,12 +1380,25 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private fun handleIntent(intent: Intent?): Boolean {
         if (intent != null && intent.action == NotificationReceiver.actionTap) {
-            // if taskJsonMapString == null, this was a main launch and we ignore
-            val taskJsonMapString =
-                intent.getStringExtra(NotificationReceiver.keyTask) ?: return true
-            val notificationTypeOrdinal =
-                intent.getIntExtra(NotificationReceiver.keyNotificationType, 0)
-            val notificationId = intent.getIntExtra(NotificationReceiver.keyNotificationId, 0)
+            if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+                return false
+            }
+            if (!intent.hasExtra(NotificationReceiver.keyNotificationId)) {
+                return false
+            }
+            val requestedNotificationId =
+                intent.getIntExtra(NotificationReceiver.keyNotificationId, 0)
+            val tapToken = intent.getStringExtra(NotificationReceiver.keyTapToken)
+            val storedTap = NotificationTapStore.resolve(
+                applicationContext,
+                requestedNotificationId,
+                tapToken
+            ) ?: return false
+            intent.removeExtra(NotificationReceiver.keyTapToken)
+
+            val taskJsonMapString = storedTap.taskJson
+            val notificationTypeOrdinal = storedTap.notificationTypeOrdinal
+            val notificationId = storedTap.notificationId
             // only process notificationTap and tapOpensFile if we have task data
             if (taskJsonMapString.isNotEmpty()) {
                 CoroutineScope(Dispatchers.Default).launch {
@@ -1674,18 +1428,25 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 }
                 // check for 'tapOpensFile'
                 if (notificationTypeOrdinal == NotificationType.complete.ordinal) {
-                    val task = bdJson.decodeFromString<Task>(taskJsonMapString)
-                    val notificationConfigJsonString =
-                        intent.extras?.getString(NotificationReceiver.keyNotificationConfig)
-                    val notificationConfig =
-                        if (notificationConfigJsonString != null) bdJson.decodeFromString<NotificationConfig>(
-                            notificationConfigJsonString
-                        )
-                        else null
-                    if (notificationConfig?.tapOpensFile == true && activity != null) {
-                        val (_, uri) = UriUtils.unpack(task.filename)
-                        val filePathOrUri = uri?.toString() ?: task.filePath(activity!!)
-                        doOpenFile(activity!!, filePathOrUri, getMimeType(filePathOrUri))
+                    try {
+                        val task = bdJson.decodeFromString<Task>(taskJsonMapString)
+                        val notificationConfigJsonString = storedTap.notificationConfigJson
+                        val notificationConfig =
+                            if (notificationConfigJsonString != null) bdJson.decodeFromString<NotificationConfig>(
+                                notificationConfigJsonString
+                            )
+                            else null
+                        if (notificationConfig?.tapOpensFile == true && activity != null) {
+                            val filePathOrUri = if (task.isUriTask()) {
+                                val (_, uri) = UriUtils.unpack(task.filename)
+                                uri?.toString() ?: task.filePath(activity!!)
+                            } else {
+                                task.filePath(activity!!)
+                            }
+                            doOpenFile(activity!!, filePathOrUri, getMimeType(filePathOrUri), task)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to open file from notification tap: $e")
                     }
                 }
             }
@@ -1726,28 +1487,29 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private fun attach(binding: ActivityPluginBinding) {
         detach()
         activity = binding.activity
+        activityBinding = binding
         binding.addRequestPermissionsResultListener(this)
         binding.addActivityResultListener(this)
-        binding.addOnNewIntentListener(fun(intent: Intent?): Boolean {
-            return handleIntent(intent)
-        })
-        if (notificationButtonText.isEmpty()) {
-            // store localized strings so they can be used in notifications even when the
-            // activity is not alive
-            notificationButtonText["Cancel"] =
-                activity!!.getString(R.string.bg_downloader_cancel)
-            notificationButtonText["Pause"] = activity!!.getString(R.string.bg_downloader_pause)
-            notificationButtonText["Resume"] =
-                activity!!.getString(R.string.bg_downloader_resume)
-        }
+        binding.addOnNewIntentListener(newIntentListener)
+        // store localized strings so they can be used in notifications even when the
+        // activity is not alive
+        notificationButtonText["Cancel"] =
+            activity!!.getString(R.string.bg_downloader_cancel)
+        notificationButtonText["Pause"] = activity!!.getString(R.string.bg_downloader_pause)
+        notificationButtonText["Resume"] =
+            activity!!.getString(R.string.bg_downloader_resume)
     }
 
     /**
-     * Detach from activity
-     *
-     * Because we don't know which activity, we can't really do much here
+     * Detach from activity and unregister listeners
      */
     private fun detach() {
+        activityBinding?.let { binding ->
+            binding.removeRequestPermissionsResultListener(this)
+            binding.removeActivityResultListener(this)
+            binding.removeOnNewIntentListener(newIntentListener)
+        }
+        activityBinding = null
         activity = null
     }
 

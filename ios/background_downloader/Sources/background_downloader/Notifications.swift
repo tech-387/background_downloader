@@ -11,7 +11,7 @@ import os.log
 
 
 /// NotificationContents
-struct NotificationContents : Codable {
+struct NotificationContents : Encodable {
     let title: String
     let body: String
     
@@ -21,7 +21,19 @@ struct NotificationContents : Codable {
     }
 }
 
-struct NotificationConfig : Codable {
+extension NotificationContents: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case title, body
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        body = try container.decodeIfPresent(String.self, forKey: .body) ?? ""
+    }
+}
+
+struct NotificationConfig : Encodable {
     let running: NotificationContents?
     let complete: NotificationContents?
     let error: NotificationContents?
@@ -30,6 +42,34 @@ struct NotificationConfig : Codable {
     let progressBar: Bool
     let tapOpensFile: Bool
     let groupNotificationId: String
+
+    func contents(for notificationType: NotificationType) -> NotificationContents? {
+        switch notificationType {
+        case .running: return running
+        case .complete: return complete
+        case .error: return error
+        case .paused: return paused
+        case .canceled: return canceled
+        }
+    }
+}
+
+extension NotificationConfig: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case running, complete, error, paused, canceled, progressBar, tapOpensFile, groupNotificationId
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        running = try container.decodeIfPresent(NotificationContents.self, forKey: .running)
+        complete = try container.decodeIfPresent(NotificationContents.self, forKey: .complete)
+        error = try container.decodeIfPresent(NotificationContents.self, forKey: .error)
+        paused = try container.decodeIfPresent(NotificationContents.self, forKey: .paused)
+        canceled = try container.decodeIfPresent(NotificationContents.self, forKey: .canceled)
+        progressBar = try container.decodeIfPresent(Bool.self, forKey: .progressBar) ?? false
+        tapOpensFile = try container.decodeIfPresent(Bool.self, forKey: .tapOpensFile) ?? false
+        groupNotificationId = try container.decodeIfPresent(String.self, forKey: .groupNotificationId) ?? ""
+    }
 }
 
 enum NotificationType : Int {
@@ -61,106 +101,94 @@ actor GroupNotification {
         return created
     }
 
-    /// Removes the notification for this group from the registry
-    static func remove(named name: String) {
+    /// Returns an already registered [GroupNotification] for [name], if any.
+    static func existing(named name: String) -> GroupNotification? {
         registryLock.lock()
         defer { registryLock.unlock() }
+        return registry[name]
+    }
+
+    /// Removes the notification for this group from the registry (only if still the same instance when supplied).
+    static func remove(named name: String, ifSame instance: GroupNotification? = nil) {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        if let instance = instance, registry[name] !== instance {
+            return
+        }
         registry.removeValue(forKey: name)
+    }
+
+    /// Removes all group notifications from the registry (for testing only).
+    static func removeAll() {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        registry.removeAll()
     }
 
     let name: String
     let notificationConfig: NotificationConfig
     
     private var notifications: [Task : NotificationType]
-    
+    private var mutationSeq: Int = 0
+
     init(name: String, notificationConfig: NotificationConfig) {
         self.name = name
         self.notificationConfig = notificationConfig
         self.notifications = [:]
     }
+
+    var currentMutationSeq: Int { mutationSeq }
+
+    func isFinishedAt(seq: Int) -> Bool {
+        isFinished && mutationSeq == seq
+    }
     
     /// NotificationId derived from group name
-    var notificationId: String {
-        get {
-            return "groupNotification:\(name)"
-        }
-    }
+    var notificationId: String { "groupNotification:\(name)" }
     
     /// Total number of notifications in this group
-    var numTotal: Int {
-        get {
-            return notifications.count
-        }
-    }
+    var numTotal: Int { notifications.count }
     
     /// Progress expressed as [numFinished]/[numTotal], except
     /// return 2.0 if numTotal is 0, to suggest that progress
     /// is undetermined
-    var progress: Double {
-        get {
-            if numTotal == 0 {
-                return 2.0
-            } else {
-                return Double(numFinished) / Double(numTotal)
-            }
-        }
-    }
+    var progress: Double { numTotal == 0 ? 2.0 : Double(numFinished) / Double(numTotal) }
     
     /// Number of "finished" notifications in this group.
     ///
     /// A "finished" notification is one that is not .running,
     /// so includes .complete, .error, .paused
-    ///
     var numFinished: Int {
-        get {
-            return notifications.filter { (_, v) in v != NotificationType.running }.count
-        }
+        notifications.filter { (_, v) in v != NotificationType.running }.count
     }
     
     /// Number of "failed" notifications in this group.
     ///
     /// A "failed" notification is one of type .error
-    ///
     var numFailed: Int {
-        get {
-            return notifications.filter { (_, v) in v == NotificationType.error }.count
-        }
+        notifications.filter { (_, v) in v == NotificationType.error }.count
     }
     
     /// True if all tasks finished, regardless of outcome
-    var isFinished: Bool {
-        get {
-            return numFinished == numTotal
-        }
-    }
+    var isFinished: Bool { numFinished == numTotal }
     
-    ///
     /// Return true if this group has an error
-    ///
-    var hasError: Bool {
-        get {
-            return numFailed > 0
-        }
-    }
+    var hasError: Bool { numFailed > 0 }
     
     /// Returns a Set of running tasks in this notificationGroup
     var runningTasks: Set<Task> {
-        get {
-            return Set(notifications.filter { (_, notificationType) in
-                notificationType == NotificationType.running
-            }.keys)
-        }
+        Set(notifications.filter { (_, notificationType) in
+            notificationType == NotificationType.running
+        }.keys)
     }
     
-    /// Int representing this group's state. If this number
+    /// Tuple representing this group's state. If this value
     /// does not change, the group state did not change.
     ///
-    /// State is determined by the number of finished notifications
-    /// and the number of total notifications
-    private var groupState: Int {
-        get {
-            return 1000 * numTotal + numFinished
-        }
+    /// State is determined by the number of total, finished,
+    /// and failed notifications
+    private var groupState: (Int, Int, Int) {
+        (numTotal, numFinished, numFailed)
     }
     
     /// Update a [task] and [notificationType] to this group,
@@ -171,6 +199,7 @@ actor GroupNotification {
         }
         let priorState = groupState
         notifications[task] = notificationType
+        mutationSeq += 1
         return priorState != groupState
     }
 }
@@ -201,33 +230,22 @@ func updateNotification(task: Task, notificationType: NotificationType, notifica
         let notificationCenter = UNUserNotificationCenter.current()
         if notificationConfig?.groupNotificationId.isEmpty ?? true {
             // regular notification
-            var notification: NotificationContents?
-            switch notificationType {
-            case .running:
-                notification = notificationConfig?.running
-            case .complete:
-                notification = notificationConfig?.complete
-            case .error:
-                notification = notificationConfig?.error
-            case .paused:
-                notification = notificationConfig?.paused
-            case .canceled:
-                notification = notificationConfig?.canceled
-            }
-            if notification == nil {
+            guard let notificationConfig = notificationConfig,
+                  let notification = notificationConfig.contents(for: notificationType)
+            else {
                 // remove a previous notification for this task (e.g. 'running'), as on Android
                 notificationCenter.removeDeliveredNotifications(withIdentifiers: [task.taskId])
                 return
             }
             let content = UNMutableNotificationContent()
-            content.title = await replaceTokens(input: notification!.title, task: task)
-            content.body = await replaceTokens(input: notification!.body, task: task)
+            content.title = await replaceTokens(input: notification.title, task: task)
+            content.body = await replaceTokens(input: notification.body, task: task)
             content.userInfo = [
                 "task": jsonStringFor(task: task) ?? "",
-                "notificationConfig": jsonStringFor(notificationConfig: notificationConfig!) ?? "",
+                "notificationConfig": jsonStringFor(notificationConfig: notificationConfig) ?? "",
                 "notificationType": notificationType.rawValue
             ]
-            addNotificationActions(task: task, notificationType: notificationType, content: content, notificationConfig: notificationConfig!)
+            addNotificationActions(task: task, notificationType: notificationType, content: content, notificationConfig: notificationConfig)
             let request = UNNotificationRequest(identifier: task.taskId,
                                                 content: content, trigger: nil)
             do {
@@ -291,6 +309,7 @@ func updateGroupNotification(
             }
             if shouldPost
             {
+                content.userInfo = ["groupNotificationId": groupNotificationId]
                 content.categoryIdentifier = !isFinished
                     ? NotificationCategory.runningWithoutPause.rawValue
                     : (hasError ? NotificationCategory.error.rawValue : NotificationCategory.complete.rawValue)
@@ -307,10 +326,13 @@ func updateGroupNotification(
             notificationCenter.removeDeliveredNotifications(withIdentifiers: [notificationId])
         }
         if isFinished {
-            // remove only if not re-activated within 5 seconds
-            try? await _Concurrency.Task.sleep(nanoseconds: 5_000_000_000)
-            if await groupNotification.isFinished {
-                GroupNotification.remove(named: groupNotificationId)
+            let finishedSeq = await groupNotification.currentMutationSeq
+            // Detach the 5s grace-period cleanup so callers never block waiting for it
+            _Concurrency.Task {
+                try? await _Concurrency.Task.sleep(nanoseconds: 5_000_000_000)
+                if await groupNotification.isFinishedAt(seq: finishedSeq) {
+                    GroupNotification.remove(named: groupNotificationId, ifSame: groupNotification)
+                }
             }
         }
     }
@@ -337,20 +359,19 @@ func registerEnqueue(task: Task, notificationConfigJsonString: String?, success:
 ///
 /// Which button(s) depends on the [notificationType]. Action buttons are defined when defining the notification categories
 func addNotificationActions(task: Task, notificationType: NotificationType, content: UNMutableNotificationContent, notificationConfig: NotificationConfig) {
-    BDPlugin.propertyLock.withLock( {
-        switch notificationType {
-        case .running:
-            content.categoryIdentifier = BDPlugin.taskIdsThatCanResume.contains(task.taskId) && notificationConfig.paused != nil ? NotificationCategory.runningWithPause.rawValue : NotificationCategory.runningWithoutPause.rawValue
-        case .paused:
-            content.categoryIdentifier = NotificationCategory.paused.rawValue
-        case .complete:
-            content.categoryIdentifier = NotificationCategory.complete.rawValue
-        case .error:
-            content.categoryIdentifier = NotificationCategory.error.rawValue
-        case .canceled:
-            content.categoryIdentifier = NotificationCategory.canceled.rawValue
-        }
-    })
+    switch notificationType {
+    case .running:
+        let canResume = ActiveTransferRegistry.shared.getCanResume(taskId: task.taskId) == true
+        content.categoryIdentifier = canResume && notificationConfig.paused != nil ? NotificationCategory.runningWithPause.rawValue : NotificationCategory.runningWithoutPause.rawValue
+    case .paused:
+        content.categoryIdentifier = NotificationCategory.paused.rawValue
+    case .complete:
+        content.categoryIdentifier = NotificationCategory.complete.rawValue
+    case .error:
+        content.categoryIdentifier = NotificationCategory.error.rawValue
+    case .canceled:
+        content.categoryIdentifier = NotificationCategory.canceled.rawValue
+    }
 }
 
 /// Returns the notificationType related to this [status]
@@ -364,43 +385,73 @@ func notificationTypeForTaskStatus(status: TaskStatus) -> NotificationType {
     }
 }
 
-let displayNameRegEx = try! NSRegularExpression(pattern: "\\{displayName\\}", options: NSRegularExpression.Options.caseInsensitive)
-let fileNameRegEx = try! NSRegularExpression(pattern: "\\{filename\\}", options: NSRegularExpression.Options.caseInsensitive)
-let metaDataRegEx = try! NSRegularExpression(pattern: "\\{metadata\\}", options: NSRegularExpression.Options.caseInsensitive)
-let progressRegEx = try! NSRegularExpression(pattern: "\\{progress\\}", options: NSRegularExpression.Options.caseInsensitive)
-let networkSpeedRegEx = try! NSRegularExpression(pattern: "\\{networkSpeed\\}", options: NSRegularExpression.Options.caseInsensitive)
-let timeRemainingRegEx = try! NSRegularExpression(pattern: "\\{timeRemaining\\}", options: NSRegularExpression.Options.caseInsensitive)
-let numFinishedRegEx = try! NSRegularExpression(pattern: "\\{numFinished\\}", options: NSRegularExpression.Options.caseInsensitive)
-let numFailedRegEx = try! NSRegularExpression(pattern: "\\{numFailed\\}", options: NSRegularExpression.Options.caseInsensitive)
-let numTotalRegEx = try! NSRegularExpression(pattern: "\\{numTotal\\}", options: NSRegularExpression.Options.caseInsensitive)
+private let notificationTokenRegEx = try! NSRegularExpression(
+    pattern: "\\{(displayName|filename|metadata|progress|networkSpeed|timeRemaining|numFinished|numFailed|numTotal)\\}",
+    options: .caseInsensitive
+)
 
-/// Replace special tokens {filename} and {metadata} with their respective values
+/// Replace special tokens such as {filename} and {metadata} with their respective values in a single pass
+/// so untrusted {filename} values cannot trigger secondary expansion of {metadata} or regex template escapes.
 func replaceTokens(input: String, task: Task, progress: Double? = nil, notificationGroup: GroupNotification? = nil) async -> String {
-    let inputString = NSMutableString()
-    inputString.append(input)
-
     let unpacked = unpack(packedString: task.filename)
     let safeFilename = unpacked.filename ?? task.filename
+    let progressValue = progress == nil ? "" : "\(Int(progress! * 100))%"
+    let numFinishedValue: String?
+    let numFailedValue: String?
+    let numTotalValue: String?
+    if let group = notificationGroup {
+        numFinishedValue = "\(await group.numFinished)"
+        numFailedValue = "\(await group.numFailed)"
+        numTotalValue = "\(await group.numTotal)"
+    } else {
+        numFinishedValue = nil
+        numFailedValue = nil
+        numTotalValue = nil
+    }
 
-    displayNameRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: task.displayName)
-    fileNameRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: safeFilename)
-    metaDataRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: task.metaData)
-    if (progress == nil) {
-        progressRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "")}
-    else {
-        progressRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "\(Int(progress! * 100))%")
+    let nsRange = NSRange(input.startIndex..<input.endIndex, in: input)
+    let matches = notificationTokenRegEx.matches(in: input, options: [], range: nsRange)
+    if matches.isEmpty {
+        return input
     }
-    networkSpeedRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "-- MB/s")
-    timeRemainingRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "--:--")
-    if (notificationGroup != nil) {
-        let numFinished = await notificationGroup!.numFinished
-        let numFailed = await notificationGroup!.numFailed
-        let numTotal = await notificationGroup!.numTotal
-        numFinishedRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "\(numFinished)")
-        numFailedRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "\(numFailed)")
-        numTotalRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "\(numTotal)")
+    var result = ""
+    var cursor = input.startIndex
+    for match in matches {
+        guard let fullRange = Range(match.range, in: input),
+              let tokenRange = Range(match.range(at: 1), in: input)
+        else {
+            continue
+        }
+        result.append(contentsOf: input[cursor..<fullRange.lowerBound])
+        let tokenName = input[tokenRange].lowercased()
+        let replacement: String?
+        switch tokenName {
+        case "displayname":
+            replacement = task.displayName
+        case "filename":
+            replacement = safeFilename
+        case "metadata":
+            replacement = task.metaData
+        case "progress":
+            replacement = progressValue
+        case "networkspeed":
+            replacement = "-- MB/s"
+        case "timeremaining":
+            replacement = "--:--"
+        case "numfinished":
+            replacement = numFinishedValue
+        case "numfailed":
+            replacement = numFailedValue
+        case "numtotal":
+            replacement = numTotalValue
+        default:
+            replacement = nil
+        }
+        result.append(replacement ?? String(input[fullRange]))
+        cursor = fullRange.upperBound
     }
-    return inputString as String
+    result.append(contentsOf: input[cursor..<input.endIndex])
+    return result
 }
 
 /// Registers notification categories and actions for the different notification types
@@ -422,46 +473,29 @@ func registerNotificationCategories() {
     let resumeAction = UNNotificationAction(identifier: "resume_action",
                                             title: localize?["Resume"] as? String ?? "Resume",
                                             options: [])
-    // Define the notification categories using these actions
-    let runningWithPauseCategory =
-    UNNotificationCategory(identifier: NotificationCategory.runningWithPause.rawValue,
-                           actions: [cancelAction, pauseAction],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let runningWithoutPauseCategory =
-    UNNotificationCategory(identifier: NotificationCategory.runningWithoutPause.rawValue,
-                           actions: [cancelAction],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let pausedCategory =
-    UNNotificationCategory(identifier: NotificationCategory.paused.rawValue,
-                           actions: [cancelInactiveAction, resumeAction],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let completeCategory =
-    UNNotificationCategory(identifier: NotificationCategory.complete.rawValue,
-                           actions: [],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let errorCategory =
-    UNNotificationCategory(identifier: NotificationCategory.error.rawValue,
-                           actions: [],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let canceledCategory =
-    UNNotificationCategory(identifier: NotificationCategory.canceled.rawValue,
-                           actions: [],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    // Register the notification type.
+    let categorySpecs: [(NotificationCategory, [UNNotificationAction])] = [
+        (.runningWithPause, [cancelAction, pauseAction]),
+        (.runningWithoutPause, [cancelAction]),
+        (.paused, [cancelInactiveAction, resumeAction]),
+        (.complete, []),
+        (.error, []),
+        (.canceled, [])
+    ]
+    let newCategories = Set(categorySpecs.map { category, actions in
+        UNNotificationCategory(
+            identifier: category.rawValue,
+            actions: actions,
+            intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: "",
+            options: .customDismissAction
+        )
+    })
+    // Register the notification categories, preserving any registered by other plugins or the host app.
     let notificationCenter = UNUserNotificationCenter.current()
-    notificationCenter.setNotificationCategories([runningWithPauseCategory, runningWithoutPauseCategory, pausedCategory, completeCategory, errorCategory, canceledCategory])
+    notificationCenter.getNotificationCategories { existingCategories in
+        let preserved = existingCategories.filter { !ourCategories.contains($0.identifier) }
+        notificationCenter.setNotificationCategories(preserved.union(newCategories))
+    }
 }
 
 /// Returns a JSON string for this NotificationConfig, or nil

@@ -6,7 +6,7 @@
 
 import Foundation
 
-struct Auth: Codable, Hashable {
+struct Auth: Encodable, Hashable {
     var accessToken: String?
     var accessHeaders: [String: String] = [:]
     var accessQueryParams: [String: String] = [:]
@@ -16,6 +16,18 @@ struct Auth: Codable, Hashable {
     var refreshQueryParams: [String: String] = [:]
     var refreshUrl: String?
     var onAuthRawHandle: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case accessToken
+        case accessHeaders
+        case accessQueryParams
+        case accessTokenExpiryTime
+        case refreshToken
+        case refreshHeaders
+        case refreshQueryParams
+        case refreshUrl
+        case onAuthRawHandle
+    }
 
     /**
      * Returns the headers specified for the access request, with the
@@ -38,14 +50,15 @@ struct Auth: Codable, Hashable {
     func addOrUpdateQueryParams(
         url: String,
         queryParams: [String: String] = [:]
-    ) -> URL {
+    ) -> URL? {
         guard let startUri = URL(string: url) else {
-            // Handle invalid URL gracefully, e.g., return the original URL or throw an error
-            return URL(string: url)!
+            return nil
         }
         guard !queryParams.isEmpty else { return startUri }
 
-        var components = URLComponents(url: startUri, resolvingAgainstBaseURL: false)!
+        guard var components = URLComponents(url: startUri, resolvingAgainstBaseURL: false) else {
+            return startUri
+        }
         var updatedQueryParams = components.queryItems?.reduce(into: [String: String]()) { (result, item) in
             result[item.name] = item.value
         } ?? [:]
@@ -55,7 +68,7 @@ struct Auth: Codable, Hashable {
         }
 
         components.queryItems = updatedQueryParams.map { URLQueryItem(name: $0.key, value: $0.value) }
-        return components.url!
+        return components.url ?? startUri
     }
     
     /// Returns true if the `accessTokenExpiryTime` is after now plus
@@ -88,5 +101,20 @@ struct Auth: Codable, Hashable {
     /// access token.
     func hasOnAuthCallback() -> Bool {
         return onAuthRawHandle != nil
+    }
+}
+
+extension Auth: Decodable {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accessToken = try container.decodeIfPresent(String.self, forKey: .accessToken)
+        accessHeaders = try container.decodeIfPresent([String: String].self, forKey: .accessHeaders) ?? [:]
+        accessQueryParams = try container.decodeIfPresent([String: String].self, forKey: .accessQueryParams) ?? [:]
+        accessTokenExpiryTime = try container.decodeIfPresent(Int64.self, forKey: .accessTokenExpiryTime)
+        refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken)
+        refreshHeaders = try container.decodeIfPresent([String: String].self, forKey: .refreshHeaders) ?? [:]
+        refreshQueryParams = try container.decodeIfPresent([String: String].self, forKey: .refreshQueryParams) ?? [:]
+        refreshUrl = try container.decodeIfPresent(String.self, forKey: .refreshUrl)
+        onAuthRawHandle = try container.decodeIfPresent(Int64.self, forKey: .onAuthRawHandle)
     }
 }

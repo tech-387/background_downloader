@@ -11,7 +11,7 @@ Instead of manually managing raw streams, callbacks, or task IDs, starting a tra
 On app startup (e.g. in `main()` or your top-level `initState()`), call `FileDownloader().start(autoCleanDatabase: true)`. 
 
 > [!TIP]
-> **Always use `autoCleanDatabase: true`**: While `autoCleanDatabase` defaults to `false` solely to preserve backward compatibility for legacy implementations, calling `FileDownloader().start(autoCleanDatabase: true)` is typically recommended. It automatically removes old, finished task records from the database and prevents it from growing indefinitely over time.
+> **Always use `autoCleanDatabase: true`**: While `autoCleanDatabase` defaults to `false` solely to preserve backward compatibility for legacy implementations, calling `FileDownloader().start(autoCleanDatabase: true)` is typically recommended. It automatically removes old or excess task records from the database (by `creationTime` / record count) and prevents it from growing indefinitely over time.
 
 Then simply create a `DownloadTask` (or `UploadTask` / `DataTask`) and call `FileDownloader().transfers.start`:
 
@@ -137,7 +137,7 @@ final transfers = await FileDownloader().transfers.startAll(
 final results = await Future.wait(transfers.map((t) => t.result));
 ```
 
-### Resume / Reconnection (`transfers.getOrStart` and `startOrGetAll`)
+### Resume / Reconnection (`transfers.getOrStart` and `getOrStartAll`)
 If your app restarts or a screen reloads, `getOrStart` finds an existing active or completed transfer (by task ID, target destination, or custom matcher) so you don't duplicate transfers:
 
 ```dart
@@ -151,7 +151,7 @@ final transfer = await FileDownloader().transfers.getOrStart(
 );
 
 // Batch resume / get-or-start for multiple tasks:
-final transfers = await FileDownloader().transfers.startOrGetAll(tasks);
+final transfers = await FileDownloader().transfers.getOrStartAll(tasks);
 ```
 
 ---
@@ -212,9 +212,9 @@ Under Android 14+ (API 34+) system requirements, **User-Initiated Data Transfer 
      url: 'https://example.com/large_video.mp4',
      filename: 'video.mp4',
      transferHints: {TransferHint.userInitiated, TransferHint.largeFile},
-     notificationConfig: const TaskNotificationConfig(
-       running: TaskNotification('Downloading', '{filename}'),
-       complete: TaskNotification('Complete', '{filename}'),
+     notificationConfig: TaskNotificationConfig(
+       running: const TaskNotification('Downloading', '{filename}'),
+       complete: const TaskNotification('Complete', '{filename}'),
        progressBar: true,
      ),
    );
@@ -258,11 +258,12 @@ TransferProgressBar(
 ```
 
 ### `TransferButton`
-An action button that dynamically switches icons between pause, resume, cancel, and completed checkmark. For transfers that do not support pausing (such as `UploadTask` or tasks with `allowPause: false`), the button displays a Cancel icon during execution:
+An action button that dynamically switches icons between pause, resume, cancel, retry, and completed checkmark. For transfers that do not support pausing (such as `UploadTask` or tasks with `allowPause: false`), the button displays a Cancel icon during execution. Set `showRetryButton: false` to hide the retry icon when a task ends in `failed`, `notFound`, or `canceled`:
 
 ```dart
 TransferButton(
   transfer: transfer,
+  showRetryButton: false, // defaults to true
   onCancel: () => print('User clicked cancel'),
 )
 ```
@@ -275,6 +276,7 @@ TransferListTile(
   transfer: transfer,
   showSpeed: true,
   showPercentage: true,
+  showRetryButton: false, // forwarded to the default TransferButton (defaults to true)
 )
 ```
 

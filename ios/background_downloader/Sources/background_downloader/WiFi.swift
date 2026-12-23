@@ -16,89 +16,42 @@ enum RequireWiFi: Int {
     forNoTasks
 }
 
-/// Manages changes to WiFi requirement, by re-enqueuing tasks if needed
+/// Serializes global `requireWiFi` changes so rapid successive toggles execute strictly in order.
+private actor WiFiChangeSerialExecutor {
+    private var tail: _Concurrency.Task<Void, Never>? = nil
+
+    func submit(
+        requireWiFi: RequireWiFi,
+        rescheduleRunningTasks: Bool,
+        alsoRestartUploads: Bool
+    ) {
+        let previous = tail
+        let next = _Concurrency.Task {
+            _ = await previous?.value
+            await TaskCoordinator.shared.reconcileWiFiChange(
+                requireWiFi: requireWiFi,
+                rescheduleRunningTasks: rescheduleRunningTasks,
+                alsoRestartUploads: alsoRestartUploads
+            )
+        }
+        tail = next
+    }
+}
+
+/// Manages changes to WiFi requirement, by delegating reconciliation to `TaskCoordinator`.
 class WiFiQueue {
     static let shared = WiFiQueue()
-    private let requireWiFiChangeQueue = DispatchQueue(label: "com.bbflight.background_downloader.requireWiFiChangeQueue", target: DispatchQueue.global())
-    private let reEnqueueQueue = DispatchQueue(label: "com.bbflight.background_downloader.reEnqueueQueue", target: DispatchQueue.global())
-    private let requireWiFiChangeSemaphore = DispatchSemaphore(value: 0)
+    private let executor = WiFiChangeSerialExecutor()
 
-    // Private initializer to prevent creating new instances
     private init() {}
-    
-    // Change the application level WiFi requirement and re-enqueue tasks as necessary
+
     func requireWiFiChange(requireWiFi: RequireWiFi, rescheduleRunningTasks: Bool, alsoRestartUploads: Bool) {
-        requireWiFiChangeQueue.async {
-            _Concurrency.Task {
-                BDPlugin.requireWiFi = requireWiFi
-                let defaults = UserDefaults.standard
-                defaults.setValue(requireWiFi.rawValue, forKey: BDPlugin.keyRequireWiFi)
-                UrlSessionDelegate.createUrlSession()
-                guard let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks
-                else {
-                    self.reEnqueuesDone()
-                    return
-                }
-                var haveReEnqueued = false
-                urlSessionTasks.forEach { urlSessionTask in
-                    if ((urlSessionTask is URLSessionDownloadTask || urlSessionTask is URLSessionUploadTask) && (urlSessionTask.state == .running || urlSessionTask.state == .suspended)) {
-                        guard let task = getTaskFrom(urlSessionTask: urlSessionTask) else {
-                            return
-                        }
-                        // compare with the request the task was created with, which the URLSession
-                        // keeps across app launches, so tasks created by an earlier launch are included
-                        let urlSessionTaskRequiresWiFi = urlSessionTask.originalRequest?.allowsCellularAccess == false
-                        BDPlugin.propertyLock.withLock {
-                            if taskRequiresWiFi(task: task) != urlSessionTaskRequiresWiFi {
-                                // requirement differs, so we need to re-enqueue
-                                if BDPlugin.progressInfo[task.taskId] == nil {
-                                    // enqueued only, so ensure it is re-enqueued and cancel
-                                    haveReEnqueued = true
-                                    BDPlugin.tasksToReEnqueue.insert(task)
-                                    urlSessionTask.cancel()
-                                } else {
-                                    if (rescheduleRunningTasks && isDownloadTask(task: task)) || (alsoRestartUploads && isUploadTask(task: task)) {
-                                        // cancel without resume data so the new URLRequest (with the updated
-                                        // allowsCellularAccess setting) is used; downloadTask(withResumeData:)
-                                        // would reuse the request embedded in the resume data
-                                        haveReEnqueued = true
-                                        BDPlugin.tasksToReEnqueue.insert(task)
-                                        urlSessionTask.cancel()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !haveReEnqueued {
-                    self.reEnqueuesDone() // nothing left to do
-                }
-            }
-            self.requireWiFiChangeSemaphore.wait() // wait for re-enqueues to complete
-        }
-    }
-    
-    func reEnqueuesDone() {
-        self.requireWiFiChangeSemaphore.signal()
-    }
-    
-    
-    /// Re-enqueue this task and associated data. Nil signals end of batch
-    func reEnqueue(_ enqueueItem: EnqueueItem?) {
-        reEnqueueQueue.async {
-            _Concurrency.Task {
-                guard let reEnqueueData = enqueueItem else {
-                    // nil value indicates end of batch of re-enqueues
-                    self.reEnqueuesDone()
-                    return
-                }
-                let timeSinceCreated = Date().timeIntervalSince(reEnqueueData.created)
-                if timeSinceCreated < 0.3 {
-                    try await _Concurrency.Task.sleep(nanoseconds: UInt64((0.3 - timeSinceCreated) * 1_000_000_000))
-                }
-                await enqueueItem?.enqueue()
-                try await _Concurrency.Task.sleep(nanoseconds: 20_000_000)
-            }
+        _Concurrency.Task {
+            await executor.submit(
+                requireWiFi: requireWiFi,
+                rescheduleRunningTasks: rescheduleRunningTasks,
+                alsoRestartUploads: alsoRestartUploads
+            )
         }
     }
 }

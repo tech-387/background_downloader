@@ -6,6 +6,9 @@ import 'dart:ui';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
+import '../utils.dart';
+import '../web_downloader.dart'
+    if (dart.library.io) '../desktop/desktop_downloader.dart';
 import 'auth_callback.dart';
 
 /// Provides an authentication handler for HTTP requests with support for access
@@ -16,30 +19,30 @@ import 'auth_callback.dart';
 /// query parameters. It supports automatic token refresh if an access token
 /// expires and facilitates using a refresh token endpoint.
 ///
-/// To use, :
-/// - Create a [Task] as with a simple url, without query parameters, and
-///   no headers. Query parameters and headers will be added based on the
-///   [Auth] object, that you add to the task via [Task.options]. Include
+/// To use:
+/// - Create a [Task] with your request URL, headers, and query parameters.
+///   Authentication headers and query parameters will be merged from the
+///   [Auth] object that you attach to the task via [Task.options]. Include
 ///   [TaskOptions] with the [Auth] object as follows:
 /// - Create an [Auth] object
-/// - Add [accessQueryParams] containing all url query parameters. If your auth
-///   uses query parameters for auth, then use `{accessToken}` to indicate where
+/// - Add [accessQueryParams] containing url query parameters for auth. If your
+///   auth uses query parameters for auth, use `{accessToken}` to indicate where
 ///   the token should go, eg `{"auth":"{accessToken}"}` will add the access
-///   token to the ur query parameter auth
-/// - Add [accessHeaders] containing all headers required for the task. If your
-///   auth uses headers, then use `{accessToken}` to indicate where the token
-///   should go, eg `{"Authentication":" Bearer {accessToken}"}` will add a
-///   typical authentication header for OAuth or JWT based requests.
+///   token to the url query parameter auth
+/// - Add [accessHeaders] containing headers required for auth. If your auth
+///   uses headers, use `{accessToken}` to indicate where the token should go,
+///   eg `{"Authorization": "Bearer {accessToken}"}` will add a typical
+///   authentication header for OAuth or JWT based requests.
 /// - Add information for refresh, eg [refreshToken], [refreshUrl] if you want
 ///   to use the default handler
-/// - If you use your own handler, add that as `onAuth` - otherwise the refresh
-///   will be attempted using [defaultOnAuth]
+/// - Provide a custom `onAuth` callback, or pass `onAuth: defaultOnAuth` to
+///   use [defaultOnAuth] (no refresh occurs when `onAuth` is `null`)
 ///
 /// For tasks that contain an [Auth] object, the background_downloader will
-/// first check if the token is expired. If the token is expired, it will call
-/// the `onAuth` callback, which should refresh the token by calling
-/// [refreshToken], which will update the [Auth] associated with the task, then
-/// return the modified task.
+/// first check if the token is expired. If the token is expired and `onAuth` is
+/// provided, it will call the `onAuth` callback, which should refresh the token
+/// (for example by calling [refreshAccessToken]), update the [Auth] associated
+/// with the task, and return the modified task.
 /// The downloader will substitute the `{accessToken}` placeholder with the
 /// accessToken in both query parameters and headers before executing the task.
 ///
@@ -130,7 +133,13 @@ class Auth {
     OnAuthCallback? onAuth,
   }) : _onAuthRawHandle = onAuth != null
            ? PluginUtilities.getCallbackHandle(onAuth)?.toRawHandle()
-           : null;
+           : null {
+    assert(onAuth == null || _onAuthRawHandle != null, _notTopLevel('onAuth'));
+  }
+
+  static String _notTopLevel(String callbackName) =>
+      '$callbackName callback must be a top level or static function, '
+      'and marked with @pragma("vm:entry-point")';
 
   /// Convert the Auth instance to JSON
   Map<String, dynamic> toJson() => {
@@ -169,18 +178,24 @@ class Auth {
           : const {},
       _onAuthRawHandle = json['onAuthRawHandle'] as int?;
 
+  /// True if [Auth] has a registered [OnAuthCallback] handle
+  bool get hasOnAuthCallback => _onAuthRawHandle != null;
+
   /// Returns the [OnAuthCallback] registered with this [Auth], or null
   OnAuthCallback? get onAuthCallback => _onAuthRawHandle != null
       ? PluginUtilities.getCallbackFromHandle(
           CallbackHandle.fromRawHandle(_onAuthRawHandle!),
-        ) as OnAuthCallback
+        ) as OnAuthCallback?
       : null;
 
   /// Set the [OnAuthCallback]
-  set onAuthCallback(OnAuthCallback? onAuth) =>
-      _onAuthRawHandle = onAuth != null
-      ? PluginUtilities.getCallbackHandle(onAuth)?.toRawHandle()
-      : null;
+  set onAuthCallback(OnAuthCallback? onAuth) {
+    final handle = onAuth != null
+        ? PluginUtilities.getCallbackHandle(onAuth)?.toRawHandle()
+        : null;
+    assert(onAuth == null || handle != null, _notTopLevel('onAuth'));
+    _onAuthRawHandle = handle;
+  }
 
   /// Returns the Uri for accessing the resource
   ///
@@ -259,26 +274,39 @@ class Auth {
         'refreshUrl, refreshUri or Auth object refreshUrl required',
       );
     }
+    final selectedRefreshUri =
+        refreshUri ?? Uri.parse(refreshUrl ?? this.refreshUrl!);
+    if (!isValidHttpUri(selectedRefreshUri)) {
+      throw ArgumentError.value(
+        selectedRefreshUri.toString(),
+        'refreshUrl',
+        'Refresh URL must use http or https scheme and include a host',
+      );
+    }
     var updatedAccessToken = false;
     var updatedRefreshToken = false;
-    final client = httpClient ?? http.Client();
+    final client =
+        httpClient ??
+        DesktopDownloader.httpClientForUrl(selectedRefreshUri.toString());
     try {
-      final selectedRefreshUri =
-          refreshUri ?? Uri.parse(refreshUrl ?? this.refreshUrl!);
       final uri = addOrUpdateQueryParams(
         uri: selectedRefreshUri,
         queryParams: expandMap(refreshQueryParams),
       );
       final headers = expandMap(refreshHeaders);
       headers['Content-type'] = 'application/json';
-      final response = await client.post(
-        uri,
-        headers: headers,
-        body: jsonEncode({
-          'grant_type': 'refresh_token',
-          'refresh_token': refreshToken,
-        }),
-      );
+      final timeout =
+          DesktopDownloader.requestTimeout ?? const Duration(seconds: 60);
+      final response = await client
+          .post(
+            uri,
+            headers: headers,
+            body: jsonEncode({
+              'grant_type': 'refresh_token',
+              'refresh_token': refreshToken,
+            }),
+          )
+          .timeout(timeout);
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         final newAuthToken = data['access_token'];
@@ -293,8 +321,7 @@ class Auth {
           }
         } else {
           log.fine(
-            'Failed to refresh access token: no access_token in response body.\n'
-            'Body is ${response.body}',
+            'Failed to refresh access token: no access_token in response body',
           );
         }
         final newRefreshToken = data['refresh_token'];
@@ -342,8 +369,8 @@ class Auth {
     return startUri.replace(queryParameters: updatedQueryParams);
   }
 
-  /// Returns true if the [accessTokenExpiryTime is after now plus
-  /// the [bufferTime], otherwise returns false
+  /// Returns true if [accessTokenExpiryTime] is earlier than now plus
+  /// [bufferTime], otherwise returns false
   bool isTokenExpired({Duration bufferTime = const Duration(seconds: 10)}) {
     if (accessTokenExpiryTime == null) return false;
     return DateTime.now().add(bufferTime).isAfter(accessTokenExpiryTime!);
